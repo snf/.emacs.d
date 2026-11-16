@@ -4,6 +4,62 @@
 (require 'markdown-preview-session)
 (require 'xwidget)
 
+(ert-deftest markdown-preview-session-serves-repository-assets ()
+  ;; Exercise the actual go-grip HTTP root, not just the constructed command.
+  (skip-unless (executable-find "go-grip"))
+  (let ((root (make-temp-file "markdown-preview-repo-" t)))
+    (unwind-protect
+        (progn
+          ;; A .git file also covers the worktree layout.
+          (write-region "gitdir: unused" nil (expand-file-name ".git" root))
+          (make-directory (expand-file-name "posts" root))
+          (make-directory (expand-file-name "assets" root))
+          (write-region "<svg xmlns=\"http://www.w3.org/2000/svg\"/>" nil
+                        (expand-file-name "assets/test.svg" root))
+          (with-temp-buffer
+            (setq buffer-file-name (expand-file-name "posts/test #1.md" root)
+                  grip--preview-file buffer-file-name
+                  grip--port (markdown-preview-session--free-port))
+            (write-region "![root](/assets/test.svg)\n![relative](../assets/test.svg)"
+                          nil buffer-file-name)
+            (unwind-protect
+                (progn
+                  (markdown-preview-session--start-go-grip)
+                  (should (equal markdown-preview-session--root
+                                 (file-name-as-directory root)))
+                  (let ((url (markdown-preview-session--url)))
+                    (should (string-suffix-p "/posts/test%20%231.md" url))
+                    (markdown-preview-session--wait url)
+                    (should (markdown-preview-session--http-ready-p url))
+                    (should (markdown-preview-session--http-ready-p
+                             (format "http://127.0.0.1:%d/assets/test.svg" grip--port)))
+                    (should (markdown-preview-session--http-ready-p
+                             (format "http://127.0.0.1:%d/posts/../assets/test.svg"
+                                     grip--port)))))
+              (when (process-live-p grip--process)
+                (delete-process grip--process))
+              (when (processp grip--process)
+                (kill-buffer (process-buffer grip--process))))))
+      (delete-directory root t))))
+
+(ert-deftest markdown-preview-session-standalone-root ()
+  (with-temp-buffer
+    (setq buffer-file-name "/tmp/preview dir/test #1.md"
+          grip--preview-file buffer-file-name
+          grip--port 20000)
+    (cl-letf (((symbol-function 'executable-find) (lambda (_) t))
+              ((symbol-function 'locate-dominating-file) (lambda (&rest _) nil))
+              ((symbol-function 'start-process)
+               (lambda (_name _buffer command &rest args)
+                 (should (equal default-directory "/tmp/preview dir/"))
+                 (should (equal command "go-grip"))
+                 ;; No file argument: go-grip must serve default-directory.
+                 (should (equal args '("--host=127.0.0.1" "--port=20000"
+                                       "--browser=false" "--bounding-box=false"))))))
+      (markdown-preview-session--start-go-grip)
+      (should (equal (markdown-preview-session--url)
+                     "http://127.0.0.1:20000/test%20%231.md")))))
+
 (ert-deftest markdown-preview-session-waits-for-http ()
   (with-temp-buffer
     (let ((attempts 0) (pauses 0))

@@ -16,6 +16,38 @@
   "Maximum seconds to wait for the preview server to respond successfully.")
 (defvar-local markdown-preview-session--widget nil
   "WebKit widget belonging to this Markdown source buffer.")
+(defvar-local markdown-preview-session--root nil
+  "Filesystem root served by this buffer's go-grip process.")
+
+(defun markdown-preview-session--start-go-grip ()
+  "Serve the repository root, preserving root-relative and sibling assets.
+go-grip uses the parent of its file argument as its HTTP root.  Passing a
+nested Markdown file would hide assets elsewhere in the repository, even
+when its working directory is the repository root.  Omit the file argument
+and navigate to the source's path relative to the served root instead."
+  (unless (executable-find "go-grip")
+    (user-error "The `go-grip' is not available in PATH environment"))
+  (setq markdown-preview-session--root
+        (or (locate-dominating-file buffer-file-name ".git")
+            (file-name-directory buffer-file-name)))
+  (let ((default-directory markdown-preview-session--root))
+    (setq grip--command 'go-grip
+          grip--process
+          (start-process (format "go-grip-%d" grip--port)
+                         (format " *go-grip-%d*" grip--port)
+                         "go-grip"
+                         (format "--host=%s" grip-preview-host)
+                         (format "--port=%d" grip--port)
+                         "--browser=false" "--bounding-box=false"))))
+
+(defun markdown-preview-session--url ()
+  "Return the source URL, retaining directories under the HTTP root."
+  (let ((path (if markdown-preview-session--root
+                  (file-relative-name grip--preview-file
+                                      markdown-preview-session--root)
+                (file-name-nondirectory grip--preview-file))))
+    (format "http://%s:%d/%s" grip-preview-host grip--port
+            (mapconcat #'url-hexify-string (split-string path "/") "/"))))
 
 (declare-function markdown-github-preview--enable-autoscroll "init" (&optional session))
 (declare-function xwidget-live-p "xwidget.c" (xwidget))
@@ -91,12 +123,16 @@ Release it before go-grip binds; a remaining bind race is reported on startup."
     (setq grip--port (markdown-preview-session--free-port))
     ;; Suppress only the premature browser launch.  grip-mode still owns
     ;; source hooks, process lifecycle and refresh-on-save behavior.
-    (let ((default-directory (file-name-directory buffer-file-name)))
-      (cl-letf (((symbol-function 'grip--preview-1) #'ignore))
+    (setq markdown-preview-session--root nil)
+    (let ((default-directory (file-name-directory buffer-file-name))
+          (start-process-function (symbol-function 'grip-start-process)))
+      (cl-letf (((symbol-function 'grip--preview-1) #'ignore)
+                ((symbol-function 'grip-start-process)
+                 (if (eq grip-command 'go-grip)
+                     #'markdown-preview-session--start-go-grip
+                   start-process-function)))
         (grip-mode 1))))
-  (let ((url (format "http://%s:%d/%s" grip-preview-host grip--port
-                     (url-hexify-string
-                      (file-name-nondirectory grip--preview-file)))))
+  (let ((url (markdown-preview-session--url)))
     (markdown-preview-session--wait url)
     (markdown-preview-session--display url)))
 
