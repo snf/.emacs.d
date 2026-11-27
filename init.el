@@ -1149,6 +1149,8 @@ results."
   :init
   (load (expand-file-name "lisp/pdf-xwidget.el" user-emacs-directory)
         nil 'nomessage)
+  (load (expand-file-name "lisp/html-xwidget.el" user-emacs-directory)
+        nil 'nomessage)
   ;; Copy WebKit's selection with M-w; keep C-c available for prefix keys.
   (defvar-local my/xwidget-webkit-copy-keys nil)
   (defvar my/xwidget-webkit-copy-keys-map
