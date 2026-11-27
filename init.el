@@ -1361,7 +1361,7 @@ This also works from a `markdown-table-display-mode' buffer."
   (grip-command 'go-grip)
   (grip-preview-host "127.0.0.1")
   (grip-preview-in-webkit t)
-  ;; Let go-grip watch the saved Markdown file, avoiding temporary sidecars.
+  ;; The WebKit preview reloads on save and serves the original Markdown file.
   (grip-real-time-refresh nil))
 
 (use-package opencl-mode

@@ -6,7 +6,6 @@
 
 (ert-deftest markdown-preview-session-serves-repository-assets ()
   ;; Exercise the actual go-grip HTTP root, not just the constructed command.
-  (skip-unless (executable-find "go-grip"))
   (let ((root (make-temp-file "markdown-preview-repo-" t)))
     (unwind-protect
         (progn
@@ -47,15 +46,23 @@
     (setq buffer-file-name "/tmp/preview dir/test #1.md"
           grip--preview-file buffer-file-name
           grip--port 20000)
-    (cl-letf (((symbol-function 'executable-find) (lambda (_) t))
+    (cl-letf (((symbol-function 'markdown-preview-session--prepare-go-grip)
+               (lambda () "/cached/go-grip"))
               ((symbol-function 'locate-dominating-file) (lambda (&rest _) nil))
+              ((symbol-function 'process-put)
+               (lambda (process property value)
+                 (should (eq process 'server))
+                 (should (eq property 'markdown-preview-session-managed))
+                 (should value)))
               ((symbol-function 'start-process)
                (lambda (_name _buffer command &rest args)
                  (should (equal default-directory "/tmp/preview dir/"))
-                 (should (equal command "go-grip"))
+                 (should (equal command "/cached/go-grip"))
                  ;; No file argument: go-grip must serve default-directory.
                  (should (equal args '("--host=127.0.0.1" "--port=20000"
-                                       "--browser=false" "--bounding-box=false"))))))
+                                       "--browser=false" "--bounding-box=false"
+                                       "--no-reload")))
+                 'server)))
       (markdown-preview-session--start-go-grip)
       (should (equal (markdown-preview-session--url)
                      "http://127.0.0.1:20000/test%20%231.md")))))
@@ -169,7 +176,9 @@
             (should (eq (car installed) widget-a))
             (should (eq (car navigated) widget-a))
             (should (= (length views) 2))
+            (should (buffer-local-value 'markdown-preview-session--source widget-a))
             (kill-buffer widget-a)
+            (should-not (buffer-local-value 'markdown-preview-session--widget source-a))
             (with-current-buffer source-a (markdown-preview-session--display "a"))
             (should (= (length views) 3))))
       (mapc (lambda (buffer) (when (buffer-live-p buffer) (kill-buffer buffer)))

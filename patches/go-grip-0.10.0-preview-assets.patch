@@ -1,0 +1,207 @@
+diff --git a/defaults/templates/layout.html b/defaults/templates/layout.html
+index 94a1cc0..8bce2bf 100644
+--- a/defaults/templates/layout.html
++++ b/defaults/templates/layout.html
+@@ -20,16 +20,24 @@
+     <style id="highlight-light" media="(prefers-color-scheme: light)">{{ .CssCodeLight }}</style>
+     <style id="highlight-dark" media="(prefers-color-scheme: dark)">{{ .CssCodeDark }}</style>
+     <link rel="stylesheet" href="/static/css/github-print.css" media="print" />
++{{if .HasMermaid}}
+     <link rel="stylesheet" href="/static/css/github-mermaid.css" />
++{{end}}
+     <link rel="stylesheet" href="/static/css/github-clipboard.css" />
++{{if .HasMath}}
+     <link rel="stylesheet" href="/static/css/mathjax.css" />
++{{end}}
+     <link rel="stylesheet" href="/static/css/theme-switch.css" />
+     <script src="/static/js/theme-switch.js"></script>
+     <script src="/static/js/clipboard-copy.js"></script>
++{{if .HasMath}}
+     <script src="/static/js/mathjax-options.js"></script>
+     <script src="/static/js/tex-mml-chtml.js"></script>
++{{end}}
++{{if .HasMermaid}}
+     <script src="/static/js/mermaid.min.js"></script>
+     <script src="/static/js/mermaid-init.js"></script>
++{{end}}
+   </head>
+ 
+   <body class="markdown-body">
+diff --git a/internal/server.go b/internal/server.go
+index 5113438..1de3464 100644
+--- a/internal/server.go
++++ b/internal/server.go
+@@ -10,6 +10,7 @@ import (
+ 	"net/url"
+ 	"path"
+ 	"regexp"
++	"slices"
+ 	"strings"
+ 	"text/template"
+ 	"unicode"
+@@ -106,12 +107,12 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
+ 			if err == nil && isFile {
+ 				setNoCacheHeaders(w)
+ 
+-				bytes, err := readToString(dir, r.URL.Path)
++				source, err := readToString(dir, r.URL.Path)
+ 				if err != nil {
+ 					log.Fatal(err)
+ 					return
+ 				}
+-				htmlContent, err := s.parser.MdToHTML(bytes)
++				htmlContent, err := s.parser.MdToHTML(source)
+ 				if err != nil {
+ 					log.Fatal(err)
+ 					return
+@@ -123,6 +124,8 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
+ 					CssCodeLight: getCssCode("github"),
+ 					CssCodeDark:  getCssCode("github-dark"),
+ 					Title:        html.EscapeString(s.pageTitle(r.URL.Path)),
++					HasMath:      bytes.Contains(htmlContent, []byte(`\(`)) || bytes.Contains(htmlContent, []byte(`\[`)),
++					HasMermaid:   hasMermaid(htmlContent),
+ 				})
+ 				if err != nil {
+ 					log.Fatal(err)
+@@ -166,6 +169,21 @@ type htmlStruct struct {
+ 	CssCodeLight string
+ 	CssCodeDark  string
+ 	Title        string
++	HasMath      bool
++	HasMermaid   bool
++}
++
++var htmlClass = regexp.MustCompile(`(?i)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
++
++func hasMermaid(content []byte) bool {
++	for _, match := range htmlClass.FindAllSubmatch(content, -1) {
++		for _, value := range match[1:] {
++			if slices.Contains(strings.Fields(string(value)), "mermaid") {
++				return true
++			}
++		}
++	}
++	return false
+ }
+ 
+ func (s *Server) pageTitle(filename string) string {
+diff --git a/internal/server_test.go b/internal/server_test.go
+index 44378bb..844ec9e 100644
+--- a/internal/server_test.go
++++ b/internal/server_test.go
+@@ -160,3 +160,43 @@ func TestFilenameTitleResponses(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestMarkdownLoadsOnlyRequiredPreviewAssets(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name     string
++		markdown string
++		math     bool
++		mermaid  bool
++	}{
++		{name: "prices and code", markdown: "Between $5 and $20.\n\n`mermaid`"},
++		{name: "math", markdown: "Example: $2x + 1$.", math: true},
++		{name: "diagram", markdown: "```mermaid\nflowchart TD\n  A --> B\n```", mermaid: true},
++		{name: "custom diagram and TeX", markdown: `<pre class='wide mermaid'>A --> B</pre><p>\(x\)</p>`, math: true, mermaid: true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := t.TempDir()
++			if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte(tt.markdown), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			server := NewServer("localhost", 6419, false, false, false, NewParser())
++			recorder := httptest.NewRecorder()
++			server.newHandler(http.Dir(dir)).ServeHTTP(recorder, httptest.NewRequest("GET", "/page.md", nil))
++			if recorder.Code != http.StatusOK {
++				t.Fatalf("unexpected response status %d", recorder.Code)
++			}
++			assets := map[string]bool{
++				"mathjax.css": tt.math, "mathjax-options.js": tt.math, "tex-mml-chtml.js": tt.math,
++				"github-mermaid.css": tt.mermaid, "mermaid.min.js": tt.mermaid, "mermaid-init.js": tt.mermaid,
++				"theme-switch.js": true, "clipboard-copy.js": true,
++			}
++			for asset, want := range assets {
++				if got := strings.Contains(recorder.Body.String(), "/"+asset+`"`); got != want {
++					t.Errorf("%s loaded = %v, want %v", asset, got, want)
++				}
++			}
++		})
++	}
++}
+diff --git a/pkg/mathjax/inline.go b/pkg/mathjax/inline.go
+index 45f5317..80ddc8d 100644
+--- a/pkg/mathjax/inline.go
++++ b/pkg/mathjax/inline.go
+@@ -28,21 +28,38 @@ func (s *inlineMathParser) Parse(parent ast.Node, block text.Reader, pc parser.C
+ 	}
+ 	block.Advance(opener)
+ 	l, pos := block.Position()
++	literalOpener := func() ast.Node {
++		block.SetPosition(l, pos)
++		return ast.NewTextSegment(startSegment.WithStop(startSegment.Start + opener))
++	}
++	if opener == 1 && (opener == len(line) || util.IsSpace(line[opener])) {
++		return literalOpener()
++	}
+ 	node := NewInlineMath()
+ 	for {
+ 		line, segment := block.PeekLine()
+ 		if line == nil {
+-			block.SetPosition(l, pos)
+-			return ast.NewTextSegment(startSegment.WithStop(startSegment.Start + opener))
++			return literalOpener()
+ 		}
+ 		for i := 0; i < len(line); i++ {
+ 			c := line[i]
++			if c == '\\' {
++				i++
++				continue
++			}
+ 			if c == '$' {
+ 				oldi := i
+ 				for ; i < len(line) && line[i] == '$'; i++ {
+ 				}
+ 				closure := i - oldi
+-				if closure == opener && (i+1 >= len(line) || line[i+1] != '$') {
++				if closure == opener {
++					// A closing single dollar must touch the equation and cannot
++					// introduce a price. Leave invalid pairs as text so a later
++					// equation can still be parsed from its own opening delimiter.
++					if opener == 1 && (oldi == 0 || util.IsSpace(line[oldi-1]) ||
++						(i < len(line) && line[i] >= '0' && line[i] <= '9')) {
++						return literalOpener()
++					}
+ 					segment := segment.WithStop(segment.Start + i - closure)
+ 					if !segment.IsEmpty() {
+ 						node.AppendChild(node, ast.NewRawTextSegment(segment))
+diff --git a/pkg/mathjax/mathjax_test.go b/pkg/mathjax/mathjax_test.go
+index 4e1039e..bf06caf 100644
+--- a/pkg/mathjax/mathjax_test.go
++++ b/pkg/mathjax/mathjax_test.go
+@@ -35,6 +35,21 @@ func TestMathJax(t *testing.T) {
+ 			in:  "$1+2$",
+ 			out: `<p><span class="math inline">\(1+2\)</span></p>`,
+ 		},
++		{
++			d:   "currency alone and alongside real math",
++			in:  `Prices start at $1,000, then $20. Example: $2x + 1$.`,
++			out: `<p>Prices start at $1,000, then $20. Example: <span class="math inline">\(2x + 1\)</span>.</p>`,
++		},
++		{
++			d:   "currency range",
++			in:  `Pay $5–$10.`,
++			out: `<p>Pay $5–$10.</p>`,
++		},
++		{
++			d:   "escaped dollar within math",
++			in:  `$x = \$5$`,
++			out: `<p><span class="math inline">\(x = \$5\)</span></p>`,
++		},
+ 		{
+ 			d:  "math block oneliner",
+ 			in: "$$1+2$$",
