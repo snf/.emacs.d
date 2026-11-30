@@ -33,7 +33,7 @@
   "Side-window slot used by the sessions sidebar."
   :type 'integer)
 
-(defcustom codex-sessions-providers '(codex opencode omp)
+(defcustom codex-sessions-providers '(codex opencode omp agy)
   "Notifier providers displayed in the sessions sidebar.
 
 Set this to nil to display every provider known to `codex-attn'."
@@ -95,6 +95,8 @@ The `success' face matches Magit's added-line green in the active theme."
   "Return the status icon for ITEM."
   (cond
    ((not (codex-sessions--item-buffer-p item)) "  ")
+   ((codex-attn-buffer-waiting-for-answer-p item)
+    (propertize "? " 'face 'codex-sessions-attention-face))
    ((codex-sessions--item-attention-p item)
     (propertize "● " 'face 'codex-sessions-attention-face))
    (t
@@ -134,7 +136,9 @@ The `success' face matches Magit's added-line green in the active theme."
   (when (codex-sessions--item-buffer-p item)
     (list :buffer item
           :provider (codex-attn-buffer-provider item)
-          'help-echo "RET or mouse-1: visit this session")))
+          'help-echo (if (codex-attn-buffer-waiting-for-answer-p item)
+                         "Waiting for answer. RET or mouse-1: visit this session"
+                       "RET or mouse-1: visit this session"))))
 
 (defun codex-sessions--buffer-at-point ()
   "Return the live session buffer represented by the node at point."

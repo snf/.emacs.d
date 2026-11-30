@@ -81,6 +81,7 @@
               ("c" . codex-in-project)
               ("o" . opencode-in-project)
               ("i" . omp-in-project)
+              ("y" . agy-in-project)
               ;; ("v" . vterm-in-project)
               ("v" . my/ghostel-project-new)
               )
@@ -93,6 +94,7 @@
   (add-to-list 'project-switch-commands '(codex-in-project "Codex") t)
   (add-to-list 'project-switch-commands '(opencode-in-project "OpenCode") t)
   (add-to-list 'project-switch-commands '(omp-in-project "Oh My Pi") t)
+  (add-to-list 'project-switch-commands '(agy-in-project "Antigravity") t)
   ;; (add-to-list 'project-switch-commands '(vterm-in-project "Vterm") t)
   (add-to-list 'project-switch-commands '(my/ghostel-project-new "New Ghostel") t)
   ;; Include vterm buffers (e.g. codex/opencode/omp) in `project-kill-buffers`.
@@ -687,35 +689,31 @@ DIRECTORY, when non-nil, is used instead of discovering the current project."
                (fboundp 'codex-attn-queue-buffer))
       (codex-attn-queue-buffer buffer 'codex)))
 
-  (defun codex--proxy-ready (project-root proxy endpoint)
+  (defun codex--proxy-ready (project-root thread-id proxy endpoint)
     "Launch a Codex TUI in PROJECT-ROOT through PROXY at ENDPOINT."
     (let ((buffer
            (run-command-in-ghostel-project
-            (codex-app-server-tui-command project-root endpoint)
+            (codex-app-server-tui-command project-root endpoint thread-id)
             "codex" project-root)))
       (with-current-buffer buffer
         (setq-local codex--app-server-proxy proxy)
         (add-hook 'kill-buffer-hook #'codex--stop-buffer-proxy nil t))
+      (when thread-id
+        (codex-attn-bind-buffer-thread buffer thread-id))
       (codex-app-server-proxy-set-thread-callback
        proxy (apply-partially #'codex--bind-remote-thread buffer))
       (codex-app-server-proxy-set-attention-callback
        proxy (apply-partially #'codex--remote-turn-complete buffer))
+      (codex-app-server-proxy-set-question-callback
+       proxy (apply-partially #'codex-attn-notify-question buffer))
       (codex--queue-buffer buffer)))
 
-  (defun codex--launch-new-remote (project-root)
-    "Start a thread-binding proxy and Codex TUI for PROJECT-ROOT."
+  (defun codex--launch-remote (project-root &optional thread-id)
+    "Start a thread-binding proxy and Codex TUI for PROJECT-ROOT.
+Resume THREAD-ID when supplied."
     (codex-app-server-start-proxy
-     (apply-partially #'codex--proxy-ready project-root)
+     (apply-partially #'codex--proxy-ready project-root thread-id)
      #'codex--remote-launch-failed))
-
-  (defun codex--launch-resumed-remote (project-root thread-id)
-    "Resume THREAD-ID in a Codex TUI rooted at PROJECT-ROOT."
-    (let ((buffer
-           (run-command-in-ghostel-project
-            (codex-app-server-tui-command project-root nil thread-id)
-            "codex" project-root)))
-      (codex-attn-bind-buffer-thread buffer thread-id)
-      (codex--queue-buffer buffer)))
 
   (defun codex--remote-launch-failed (error-message)
     "Report a remote Codex startup ERROR-MESSAGE."
@@ -728,7 +726,7 @@ DIRECTORY, when non-nil, is used instead of discovering the current project."
     (let ((project-root (codex--project-root)))
       (message "Preparing shared Codex app-server...")
       (codex-app-server-ensure
-       (apply-partially #'codex--launch-new-remote project-root)
+       (apply-partially #'codex--launch-remote project-root)
        #'codex--remote-launch-failed)))
 
   (defun codex-resume-in-project (thread-id)
@@ -737,7 +735,7 @@ DIRECTORY, when non-nil, is used instead of discovering the current project."
     (require 'codex-app-server)
     (let ((project-root (codex--project-root)))
       (codex-app-server-ensure
-       (apply-partially #'codex--launch-resumed-remote
+       (apply-partially #'codex--launch-remote
                         project-root thread-id)
        #'codex--remote-launch-failed)))
 
@@ -755,7 +753,12 @@ DIRECTORY, when non-nil, is used instead of discovering the current project."
     (let ((buf (run-command-in-ghostel-project "omp" "omp")))
       (when (and (buffer-live-p buf)
                  (fboundp 'codex-attn-queue-buffer))
-        (codex-attn-queue-buffer buf 'omp)))))
+        (codex-attn-queue-buffer buf 'omp))))
+
+  (defun agy-in-project ()
+    "Open Ghostel in the project root and execute Antigravity CLI."
+    (interactive)
+    (run-command-in-ghostel-project "agy" "agy")))
 
 ;; VTerm configuration kept as a fallback/reference.
 ;; (use-package vterm

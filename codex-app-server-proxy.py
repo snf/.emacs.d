@@ -80,12 +80,40 @@ async def _run_proxy(endpoint: str, host: str) -> None:
         nonlocal reported_thread
         request_context: dict[str, tuple[str, str | None]] = {}
         turn_threads: dict[str, str] = {}
+        pending_questions: dict[tuple[str, str | int], str] = {}
 
         def report(thread_id: str | None) -> None:
             nonlocal reported_thread
             if thread_id and thread_id != reported_thread:
                 reported_thread = thread_id
                 _emit("thread", thread_id=thread_id)
+
+        def report_question(message: dict[str, Any]) -> None:
+            params = message.get("params")
+            rpc_id = message.get("id")
+            if not isinstance(params, dict) or not isinstance(rpc_id, (str, int)):
+                return
+            thread_id = params.get("threadId")
+            turn_id = params.get("turnId")
+            item_id = params.get("itemId")
+            if (
+                params.get("isBlocking") is True
+                and isinstance(thread_id, str)
+                and thread_id == reported_thread
+                and isinstance(turn_id, str)
+                and isinstance(item_id, str)
+            ):
+                request_id = f"{turn_id}:{item_id}"
+                key = (thread_id, rpc_id)
+                if pending_questions.get(key) != request_id:
+                    pending_questions[key] = request_id
+                    _emit("question-asked", thread_id=thread_id, request_id=request_id)
+
+        def resolve_question(thread_id: Any, rpc_id: Any) -> None:
+            if isinstance(thread_id, str) and isinstance(rpc_id, (str, int)):
+                request_id = pending_questions.pop((thread_id, rpc_id), None)
+                if request_id is not None:
+                    _emit("question-resolved", thread_id=thread_id, request_id=request_id)
 
         try:
             async with connect(endpoint, compression=None, max_size=None) as upstream:
@@ -119,25 +147,34 @@ async def _run_proxy(endpoint: str, host: str) -> None:
                         message = _parse_message(raw)
                         if message is not None:
                             response_id = message.get("id")
+                            method = message.get("method")
+                            # Server requests can reuse a client request's ID.
+                            # Only a response may consume the client-side entry.
                             context = (
                                 request_context.pop(str(response_id), None)
-                                if isinstance(response_id, (str, int))
+                                if method is None and isinstance(response_id, (str, int))
                                 else None
                             )
                             if context is not None:
-                                method, request_thread_id = context
-                                if method in {"thread/start", "thread/resume", "thread/fork"}:
+                                request_method, request_thread_id = context
+                                if request_method in {"thread/start", "thread/resume", "thread/fork"}:
                                     # A shared app-server can deliver lifecycle
                                     # notifications for other threads.  Only a
                                     # response to this TUI's own selection request
                                     # identifies the buffer's thread.
                                     report(_thread_id_from_result(message))
-                                elif method == "turn/start":
+                                elif request_method == "turn/start":
                                     turn_id = _turn_id_from_result(message)
                                     thread_id = request_thread_id or reported_thread
                                     if turn_id and thread_id:
                                         turn_threads[turn_id] = thread_id
-                            if message.get("method") == "turn/completed":
+                            if method == "item/tool/requestUserInput":
+                                report_question(message)
+                            elif method == "serverRequest/resolved":
+                                params = message.get("params")
+                                if isinstance(params, dict):
+                                    resolve_question(params.get("threadId"), params.get("requestId"))
+                            elif method == "turn/completed":
                                 turn_id = _turn_id_from_notification(message)
                                 thread_id = (
                                     turn_threads.pop(turn_id, None)
@@ -170,6 +207,9 @@ async def _run_proxy(endpoint: str, host: str) -> None:
             _emit("error", message=str(exc))
             with contextlib.suppress(Exception):
                 await client.close(code=1011, reason="upstream connection failed")
+        finally:
+            for thread_id, rpc_id in tuple(pending_questions):
+                resolve_question(thread_id, rpc_id)
 
     async with serve(handler, host, 0, compression=None, max_size=None) as server:
         socket = server.sockets[0]

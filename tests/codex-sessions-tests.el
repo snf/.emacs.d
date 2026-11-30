@@ -49,7 +49,7 @@ Each item in SPECS is (SYMBOL NAME)."
          (codex-attn--sessions-by-buffer (make-hash-table :test 'eq))
          (codex-attn--pending-sessions nil)
          (codex-attn--actionable-session-list nil)
-         (codex-sessions-providers '(codex opencode omp))
+         (codex-sessions-providers (default-value 'codex-sessions-providers))
          (codex-sessions--last-buffer-signature nil)
          (codex-sessions--refresh-timer nil))
      ,@body))
@@ -79,6 +79,15 @@ Each item in SPECS is (SYMBOL NAME)."
       (should (equal (codex-sessions--buffers) (list session)))
       (should (eq (codex-attn-buffer-provider session) 'omp))
       (should (equal (codex-sessions--display-name session) "project")))))
+
+(ert-deftest codex-sessions-includes-agy-and-marks-questions ()
+  (codex-sessions-test--with-state
+    (codex-sessions-test--with-buffers
+        ((session "*agy: project*"))
+      (puthash session '((:request_id "agy-question")) codex-attn--sessions-by-buffer)
+      (should (equal (codex-sessions--buffers) (list session)))
+      (should (eq (codex-attn-buffer-provider session) 'agy))
+      (should (equal (substring-no-properties (codex-sessions--item-icon session)) "? ")))))
 
 (ert-deftest codex-sessions-renders-and-refreshes-renamed-buffer ()
   (codex-sessions-test--with-state

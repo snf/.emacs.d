@@ -1,0 +1,35 @@
+{
+  "codex-attn": {
+    "PreToolUse": [
+      {
+        "matcher": "^ask_question$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.emacs.d/codex-notify.py\" --provider agy",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^ask_question$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.emacs.d/codex-notify.py\" --provider agy",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 \"$HOME/.emacs.d/codex-notify.py\" --provider agy",
+        "timeout": 3
+      }
+    ]
+  }
+}

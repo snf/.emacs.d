@@ -1,7 +1,7 @@
-;;; codex-attn.el --- Codex/OpenCode/OMP attention indicator -*- lexical-binding: t; -*-
+;;; codex-attn.el --- Agent terminal attention indicator -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Modeline indicator and session jumping for pending Codex/OpenCode/OMP turns.
+;; Modeline indicator and session jumping for completed turns and questions.
 
 ;;; Code:
 
@@ -11,7 +11,7 @@
 (require 'filenotify)
 
 (defgroup codex-attn nil
-  "Codex/OpenCode/OMP attention indicator."
+  "Agent terminal attention indicator."
   :group 'tools)
 
 (defcustom codex-attn-state-dir
@@ -29,10 +29,16 @@
   "Directory where Oh My Pi notify writes per-session state files."
   :type 'directory)
 
+(defcustom codex-attn-agy-state-dir
+  (expand-file-name "agy/threads" (or (getenv "XDG_CACHE_HOME") "~/.cache/"))
+  "Directory where Antigravity CLI writes per-session attention files."
+  :type 'directory)
+
 (defcustom codex-attn-providers
   `((codex :state-dir ,codex-attn-state-dir :buffer-prefix "*codex: ")
     (opencode :state-dir ,codex-attn-opencode-state-dir :buffer-prefix "*opencode: ")
-    (omp :state-dir ,codex-attn-omp-state-dir :buffer-prefix "*omp: "))
+    (omp :state-dir ,codex-attn-omp-state-dir :buffer-prefix "*omp: ")
+    (agy :state-dir ,codex-attn-agy-state-dir :buffer-prefix "*agy: "))
   "Provider definitions.
 
 Each entry is:
@@ -130,6 +136,7 @@ query functions such as `codex-attn-buffers' and
           ('codex codex-attn-state-dir)
           ('opencode codex-attn-opencode-state-dir)
           ('omp codex-attn-omp-state-dir)
+          ('agy codex-attn-agy-state-dir)
           (_ nil)))))
 
 (defun codex-attn--provider-buffer-prefix (provider)
@@ -245,6 +252,11 @@ The returned buffer objects retain their identity when their names change."
   (and (buffer-live-p buffer)
        (consp (gethash buffer codex-attn--sessions-by-buffer))))
 
+(defun codex-attn-buffer-waiting-for-answer-p (buffer)
+  "Return non-nil if BUFFER has an unseen question awaiting an answer."
+  (seq-some #'codex-attn--question-open-p
+            (gethash buffer codex-attn--sessions-by-buffer)))
+
 ;; (defalias 'codex-attn--vterm-buffers #'codex-attn--terminal-buffers)
 
 (defun codex-attn--rebuild-buffer-index ()
@@ -358,6 +370,26 @@ identifies the completed turn."
         (run-hooks 'codex-attn-state-change-hook)))
     thread-id))
 
+(defun codex-attn-notify-question (buffer event thread-id request-id)
+  "Forward EVENT about Codex REQUEST-ID for terminal BUFFER and THREAD-ID."
+  (when (codex-attn--provider-terminal-buffer-p buffer 'codex)
+    (with-current-buffer buffer
+      (when codex-attn-terminal-id
+        (let* ((cwd default-directory)
+               (default-directory (expand-file-name "~/"))
+               (process-environment (codex-attn--environment-with-identity
+                                     process-environment codex-attn-terminal-id))
+               (status (call-process
+                        "python3" nil nil nil
+                        (expand-file-name "codex-notify.py" user-emacs-directory)
+                        "--provider" "codex" "--state-dir"
+                        (codex-attn--provider-state-dir 'codex)
+                        (json-encode (list :type event :thread_id thread-id
+                                           :request_id request-id :cwd cwd)))))
+          (if (eq status 0)
+              (when codex-attn-mode (codex-attn--schedule-refresh))
+            (message "codex-attn: question notifier exited with %s" status)))))))
+
 (defun codex-attn--current-attn-buffer ()
   (let ((buf (window-buffer (selected-window))))
     ;; A selected window can remain selected while the user is in another app.
@@ -401,8 +433,16 @@ identifies the completed turn."
 (defun codex-attn--session-key (session)
   (plist-get session :file))
 
+(defun codex-attn--session-event-id (session)
+  (or (plist-get session :request_id) (plist-get session :turn_id)))
+
+(defun codex-attn--question-open-p (session)
+  (and (plist-get session :request_id)
+       (not (plist-get session :question_resolved))))
+
 (defun codex-attn--buffer-for-session (session)
   (let* ((thread-id (codex-attn--session-thread-id session))
+         (request-id (plist-get session :request_id))
          (terminal (and (codex-attn--session-owned-p session)
                         (codex-attn--buffer-for-terminal-id
                          (codex-attn--session-terminal-id session)))))
@@ -410,6 +450,9 @@ identifies the completed turn."
      ;; Multiple terminals can display one thread.  Its originating terminal
      ;; takes precedence over the single buffer stored in the thread index.
      (when (and terminal
+                (or (not request-id)
+                    (codex-attn--provider-terminal-buffer-p
+                     terminal (codex-attn--session-provider session)))
                 (or (not (buffer-local-value 'codex-attn--thread-binding-explicit terminal))
                     (null (buffer-local-value 'codex-attn-thread-id terminal))
                     (equal thread-id
@@ -419,7 +462,8 @@ identifies the completed turn."
        terminal)
      ;; A terminal may have switched threads, or a thread may have been resumed
      ;; in a new terminal.  Never replace an explicit binding with an old event.
-     (codex-attn--buffer-for-thread-id thread-id))))
+     (unless request-id
+       (codex-attn--buffer-for-thread-id thread-id)))))
 
 (defun codex-attn--acknowledgement-file (file)
   (expand-file-name (concat "acknowledged/" (file-name-nondirectory file))
@@ -444,15 +488,15 @@ identifies the completed turn."
 (defun codex-attn--turn-acknowledged-p (file turn-id)
   (and file turn-id (member turn-id (codex-attn--acknowledged-turns file))))
 
-(defun codex-attn--remember-acknowledged-turn (session)
+(defun codex-attn--remember-acknowledged-event (session)
   "Persist a read receipt before removing SESSION's pending state."
   (let ((file (plist-get session :file))
-        (turn-id (plist-get session :turn_id)))
-    (when (and file turn-id
-               (not (codex-attn--turn-acknowledged-p file turn-id)))
+        (event-id (codex-attn--session-event-id session)))
+    (when (and file event-id
+               (not (codex-attn--turn-acknowledged-p file event-id)))
       (let* ((receipt (codex-attn--acknowledgement-file file))
              (directory (file-name-directory receipt))
-             (turns (cons turn-id (codex-attn--acknowledged-turns file))))
+             (turns (cons event-id (codex-attn--acknowledged-turns file))))
         (make-directory directory t)
         (let ((temporary (make-temp-file (expand-file-name ".receipt-" directory))))
           (unwind-protect
@@ -489,13 +533,14 @@ identifies the completed turn."
                         (seq-filter
                          (lambda (session)
                            (or (memq session (gethash buf codex-attn--sessions-by-buffer))
-                               (and (equal (codex-attn--session-thread-id session)
+                               (and (not (plist-get session :request_id))
+                                    (equal (codex-attn--session-thread-id session)
                                            (buffer-local-value 'codex-attn-thread-id buf))
                                     (eq (codex-attn--session-provider session)
                                         (codex-attn--buffer-provider buf)))))
                          codex-attn--pending-sessions))))
     (dolist (session sessions)
-      (codex-attn--remember-acknowledged-turn session)
+      (codex-attn--remember-acknowledged-event session)
       (codex-attn--forget-session session t))
     (when sessions
       (codex-attn--rebuild-actionable-index))
@@ -549,6 +594,8 @@ identifies the completed turn."
     (list :provider (codex-attn--provider-symbol provider)
           :thread_id (and thread-id (format "%s" thread-id))
           :turn_id turn-id
+          :request_id (plist-get data :request_id)
+          :question_resolved (plist-get data :question_resolved)
           :cwd cwd
           :emacs_instance_id (and emacs-instance-id (format "%s" emacs-instance-id))
           :terminal_id (and terminal-id (format "%s" terminal-id))
@@ -605,7 +652,8 @@ identifies the completed turn."
        (let ((session (plist-get entry :session)))
          (when (and session (codex-attn--session-relevant-p session)
                     (not (codex-attn--turn-acknowledged-p
-                          (plist-get session :file) (plist-get session :turn_id))))
+                          (plist-get session :file)
+                          (codex-attn--session-event-id session))))
            (push session sessions))))
      codex-attn--state-cache)
     sessions))
@@ -617,8 +665,9 @@ identifies the completed turn."
                       codex-attn--emacs-instance-id)
                ;; A resumed thread can still carry the closed terminal's
                ;; identity, retained by the shared server's notify hook.
-               (not (codex-attn--buffer-for-thread-id
-                     (codex-attn--session-thread-id session)))
+               (or (plist-get session :request_id)
+                   (not (codex-attn--buffer-for-thread-id
+                         (codex-attn--session-thread-id session))))
                (not (codex-attn--buffer-for-terminal-id
                      (codex-attn--session-terminal-id session))))
       (codex-attn--forget-session session t))))
@@ -783,7 +832,10 @@ identifies the completed turn."
                           'codex-attn-modeline-alert-face
                         'codex-attn-modeline-idle-face)
                 'mouse-face 'mode-line-highlight
-                'help-echo "Agent pending. mouse-1: jump to most recent"
+                'help-echo (if (seq-some #'codex-attn--question-open-p
+                                        codex-attn--actionable-session-list)
+                               "Waiting for answer. mouse-1: visit session"
+                             "Agent pending. mouse-1: visit session")
                 'local-map codex-attn--modeline-map)))
 
 (defun codex-attn--on-buffer-visibility-change (&rest _)
@@ -806,15 +858,19 @@ identifies the completed turn."
 (defun codex-attn--sort-sessions (sessions keyfn predicate)
   (sort (copy-sequence sessions)
         (lambda (a b)
-          (funcall predicate
-                   (funcall keyfn a)
-                   (funcall keyfn b)))))
+          (let ((question-a (codex-attn--question-open-p a))
+                (question-b (codex-attn--question-open-p b)))
+            (if (eq question-a question-b)
+                (funcall predicate (funcall keyfn a) (funcall keyfn b))
+              question-a)))))
 
 (defun codex-attn--format-session (session)
   (let* ((provider (symbol-name (codex-attn--session-provider session)))
          (thread (or (codex-attn--session-thread-id session) ""))
          (cwd (or (plist-get session :cwd) ""))
-         (msg (or (plist-get session :last_assistant_message) ""))
+         (msg (cond ((codex-attn--question-open-p session) "Waiting for answer")
+                    ((plist-get session :request_id) "Question resolved")
+                    (t (or (plist-get session :last_assistant_message) ""))))
          (short-thread (if (> (length thread) 8) (substring thread 0 8) thread))
          (short-cwd (if (string-empty-p cwd) "" (abbreviate-file-name cwd)))
          (clean-msg (string-trim (replace-regexp-in-string "[\r\n]+" " " msg))))
@@ -848,7 +904,7 @@ ORDER can be `fifo` or `recent`."
     sessions))
 
 (defun codex-attn--ack-session (session)
-  (codex-attn--remember-acknowledged-turn session)
+  (codex-attn--remember-acknowledged-event session)
   (codex-attn--forget-session session t)
   (codex-attn--rebuild-actionable-index)
   (codex-attn--update-indicator))
@@ -906,10 +962,10 @@ ORDER can be `fifo` or `recent`."
                provider (or thread-id "unknown")))))
 
 (defun codex-attn-jump-most-recent ()
-  "Jump to the oldest pending session.
+  "Jump to the oldest unanswered question or pending session.
 
 Acknowledging only the selected session leaves later completions pending, so
-repeating the command advances through attention in completion order."
+repeating the command advances through the attention queue."
   (interactive)
   (let ((sessions (codex-attn-pending-sessions 'fifo)))
     (if sessions
@@ -952,16 +1008,18 @@ repeating the command advances through attention in completion order."
     status))
 
 (define-minor-mode codex-attn-mode
-  "Global mode for Codex/OpenCode attention indicator."
+  "Global mode for the agent terminal attention indicator."
   :global t
   (if codex-attn-mode
       (progn
         (add-hook 'window-selection-change-functions #'codex-attn--on-buffer-visibility-change)
         (add-hook 'window-buffer-change-functions #'codex-attn--on-buffer-visibility-change)
+        (add-function :after after-focus-change-function #'codex-attn--on-buffer-visibility-change)
         (add-to-list 'global-mode-string codex-attn--modeline-entry t)
         (codex-attn--start-watch))
     (remove-hook 'window-selection-change-functions #'codex-attn--on-buffer-visibility-change)
     (remove-hook 'window-buffer-change-functions #'codex-attn--on-buffer-visibility-change)
+    (remove-function after-focus-change-function #'codex-attn--on-buffer-visibility-change)
     (codex-attn--stop-watch)
     (codex-attn--stop-blink)
     (setq codex-attn--visible-pending nil)

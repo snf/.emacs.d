@@ -43,6 +43,69 @@ class CodexNotifyTests(unittest.TestCase):
     def read_context(self, thread="thread-1"):
         return json.loads((self.context_dir / f"{thread}.json").read_text())
 
+    def agy_hook(self, name, **fields):
+        payload = {"hookEventName": name, "conversationId": "agy-conversation", **fields}
+        result = subprocess.check_output(
+            [sys.executable, str(SCRIPT), "--provider", "agy"],
+            input=json.dumps(payload), env=self.env, text=True,
+        )
+        return json.loads(result)
+
+    def test_agy_question_resolution_keeps_unread_alert_and_visit_blocks_replay(self):
+        fields = {
+            "toolCall": {"name": "ask_question", "id": "call-1", "args": {"questions": [{"question": "Pick one"}]}},
+            "stepIdx": 0,
+            "workspacePaths": ["/tmp/project"],
+        }
+        self.assertEqual(self.agy_hook("PreToolUse", **fields), {"decision": "allow"})
+        question, = self.state_dir.glob("question-*.json")
+        unread = json.loads(question.read_text())
+        self.assertEqual(unread["thread_id"], "agy-conversation")
+        self.assertEqual(unread["request_id"], "call-1")
+        self.assertEqual(unread["provider"], "agy")
+        self.assertEqual(unread["cwd"], "/tmp/project")
+        self.assertNotIn("questions", unread)
+        self.assertEqual(self.agy_hook("PostToolUse", **fields), {})
+        resolved = json.loads(question.read_text())
+        self.assertEqual(resolved, {**unread, "question_resolved": True})
+
+        receipts = self.state_dir / "acknowledged"
+        receipts.mkdir()
+        (receipts / question.name).write_text(json.dumps({"turn_ids": ["call-1"]}))
+        question.unlink()
+        self.agy_hook("PreToolUse", **fields)
+        self.assertFalse(question.exists())
+        self.agy_hook("PreToolUse", **{**fields, "toolCall": {"name": "ask_question", "id": "call-2"}})
+        new_question, = self.state_dir.glob("question-*.json")
+        self.assertEqual(json.loads(new_question.read_text())["request_id"], "call-2")
+        self.assertFalse(self.context_dir.exists())
+
+    def test_agy_completion_uses_transcript_progress_and_resolves_canceled_question(self):
+        self.agy_hook("PreToolUse", toolCall={"name": "ask_question"}, stepIdx=2)
+        self.agy_hook("Stop", fullyIdle=True, terminationReason="CANCELED")
+        question, = self.state_dir.glob("question-*.json")
+        self.assertEqual(json.loads(question.read_text())["request_id"], "2")
+        self.assertTrue(json.loads(question.read_text())["question_resolved"])
+        completion = self.state_dir / "agy-conversation.json"
+        self.assertFalse(completion.exists())
+
+        transcript = Path(self.tmp.name) / "transcript.jsonl"
+        transcript.write_text("turn one\n")
+        fields = {"terminationReason": "NO_TOOL_CALL", "executionNum": 0, "transcriptPath": str(transcript)}
+        self.agy_hook("Stop", fullyIdle=False, **fields)
+        self.assertFalse(completion.exists())
+        self.agy_hook("Stop", fullyIdle=True, **fields)
+        first = json.loads(completion.read_text())
+        self.assertIsNotNone(first["turn_id"])
+        self.agy_hook("Stop", fullyIdle=True, **fields)
+        self.assertEqual(json.loads(completion.read_text()), first)
+        with transcript.open("a") as stream:
+            stream.write("turn two\n")
+        self.agy_hook("Stop", fullyIdle=True, **fields)
+        second = json.loads(completion.read_text())
+        self.assertNotEqual(first["turn_id"], second["turn_id"])
+        self.assertEqual(second["terminal_id"], "terminal-1")
+
     def test_copies_required_process_identity(self):
         self.notify(
             {

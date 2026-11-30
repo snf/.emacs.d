@@ -326,6 +326,14 @@ was added, without restarting their live TUI connections."
             process
             (plist-get message :thread_id)
             (plist-get message :turn_id)))
+          ((or "question-asked" "question-resolved")
+           (let ((event (list (plist-get message :type)
+                              (plist-get message :thread_id)
+                              (plist-get message :request_id))))
+             (if-let* ((callback (process-get process 'codex-question-callback)))
+                 (apply callback event)
+               (process-put process 'codex-pending-questions
+                            (cons event (process-get process 'codex-pending-questions))))))
           ("error"
            (let ((error-message (plist-get message :message)))
              (if-let* ((callback
@@ -395,6 +403,15 @@ ERROR-CALLBACK if the proxy exits before or during use."
 (defun codex-app-server-proxy-set-attention-callback (process callback)
   "Arrange for CALLBACK to receive this proxy's completed thread and turn IDs."
   (process-put process 'codex-attention-callback callback))
+
+;;;###autoload
+(defun codex-app-server-proxy-set-question-callback (process callback)
+  "Arrange for CALLBACK to receive this proxy's question events and IDs."
+  (let ((pending (nreverse (process-get process 'codex-pending-questions))))
+    (process-put process 'codex-question-callback callback)
+    (process-put process 'codex-pending-questions nil)
+    (dolist (event pending)
+      (apply callback event))))
 
 ;;;###autoload
 (defun codex-app-server-tui-command (directory &optional endpoint thread-id)

@@ -16,6 +16,75 @@ spec.loader.exec_module(proxy)
 
 
 class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reports_only_blocking_questions_for_the_displayed_thread(self):
+        def question(thread_id, rpc_id, is_blocking=True):
+            return {
+                "id": rpc_id,
+                "method": "item/tool/requestUserInput",
+                "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "item-1",
+                           "isBlocking": is_blocking, "questions": []},
+            }
+
+        def resolution(thread_id, rpc_id):
+            return {"method": "serverRequest/resolved",
+                    "params": {"threadId": thread_id, "requestId": rpc_id}}
+
+        # This server-to-client request and the TUI's turn/start use the same ID.
+        blocking = question("current-thread", 2)
+        opened = [question("elsewhere", 3), question("current-thread", 4, False), blocking, blocking]
+        closed = [resolution("elsewhere", 2), resolution("current-thread", 2), {
+            "method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}},
+        }]
+        answer = {"id": 2, "result": {"answers": {}}}
+
+        async def upstream_handler(websocket):
+            resume = json.loads(await websocket.recv())
+            await websocket.send(json.dumps({"id": resume["id"], "result": {"thread": {"id": "current-thread"}}}))
+            turn = json.loads(await websocket.recv())
+            for frame in opened:
+                await websocket.send(json.dumps(frame))
+            await websocket.send(json.dumps({"id": turn["id"], "result": {"turn": {"id": "turn-1"}}}))
+            self.assertEqual(json.loads(await websocket.recv()), answer)
+            for frame in closed:
+                await websocket.send(json.dumps(frame))
+
+        async with serve(upstream_handler, "127.0.0.1", 0) as upstream:
+            port = upstream.sockets[0].getsockname()[1]
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, str(SCRIPT), "--endpoint", f"ws://127.0.0.1:{port}",
+                stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                async with asyncio.timeout(5):
+                    ready = json.loads(await process.stdout.readline())
+                    async with connect(ready["endpoint"]) as client:
+                        await client.send(json.dumps({"id": 1, "method": "thread/resume",
+                                                      "params": {"threadId": "current-thread"}}))
+                        await client.recv()
+                        self.assertEqual(json.loads(await process.stdout.readline()),
+                                         {"type": "thread", "thread_id": "current-thread"})
+                        await client.send(json.dumps({"id": 2, "method": "turn/start",
+                                                      "params": {"threadId": "current-thread"}}))
+                        for frame in opened:
+                            self.assertEqual(json.loads(await client.recv()), frame)
+                        await client.recv()  # turn/start response
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "question-asked", "thread_id": "current-thread", "request_id": "turn-1:item-1",
+                        })
+                        await client.send(json.dumps(answer))
+                        for frame in closed:
+                            self.assertEqual(json.loads(await client.recv()), frame)
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "question-resolved", "thread_id": "current-thread", "request_id": "turn-1:item-1",
+                        })
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "attention", "thread_id": "current-thread", "turn_id": "turn-1",
+                        })
+            finally:
+                if process.returncode is None:
+                    process.terminate()
+                    await asyncio.wait_for(process.wait(), 2)
+
     async def test_relays_overlapping_clients_and_reports_threads(self):
         async def upstream_handler(websocket: ServerConnection) -> None:
             async for raw in websocket:

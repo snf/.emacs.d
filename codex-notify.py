@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 
 CONTEXT_MESSAGE_MAX_CHARS = 16_384
@@ -175,6 +178,113 @@ def _same_completed_turn(old, data):
     )
 
 
+def _state_dir(provider, configured):
+    if configured:
+        return configured
+    cache_home = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+    return os.path.join(cache_home, provider, "threads")
+
+
+def _acknowledged(path, event_id):
+    if event_id is None:
+        return False
+    path = Path(path)
+    receipt = _read_json_file(path.with_name("acknowledged") / path.name)
+    return bool(receipt and event_id in receipt.get("turn_ids", []))
+
+
+def _valid_thread_id(thread_id):
+    return isinstance(thread_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", thread_id) is not None
+
+
+def _mark_question_resolved(path, data):
+    if (
+        data and data.get("request_id") and not data.get("question_resolved")
+        and not _acknowledged(path, data["request_id"])
+    ):
+        _atomic_write_json(path, {**data, "question_resolved": True})
+
+
+def _notify_question(provider, state_dir, thread_id, identity, event):
+    request_id = event.get("request_id")
+    if not (_valid_thread_id(thread_id) and all(identity)
+            and isinstance(request_id, str) and request_id):
+        return
+
+    # Scope receipts to the request and the terminal that received it.
+    digest = hashlib.sha256(json.dumps([request_id, *identity]).encode()).hexdigest()
+    path = Path(state_dir) / f"question-{thread_id}.{digest}.json"
+    old = _read_json_file(path)
+    if event["type"] == "question-resolved":
+        _mark_question_resolved(path, old)
+    elif not old and not _acknowledged(path, request_id):
+        now = time.time()
+        _atomic_write_json(path, {
+            "state_version": 3,
+            "type": "question-asked",
+            "thread_id": thread_id,
+            "provider": provider,
+            "request_id": request_id,
+            "cwd": event.get("cwd"),
+            "pending_since": now,
+            "last_event_ts": now,
+            "emacs_instance_id": identity[0],
+            "terminal_id": identity[1],
+        })
+
+
+def _agy_turn_id(event):
+    # agy can reuse executionNum on consecutive turns. The transcript position
+    # distinguishes them without reading the conversation's contents.
+    transcript_path = event.get("transcriptPath")
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return None
+    try:
+        stat = Path(transcript_path).expanduser().stat()
+    except OSError:
+        return None
+    return f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _notify_agy(hook, configured_state_dir, event, identity):
+    thread_id = event.get("conversationId")
+    if not (_valid_thread_id(thread_id) and all(identity)):
+        return
+    state_dir = _state_dir("agy", configured_state_dir)
+    cwd = event.get("cwd")
+    if not isinstance(cwd, str):
+        workspaces = event.get("workspacePaths")
+        cwd = workspaces[0] if isinstance(workspaces, list) and workspaces else None
+
+    if hook in ("PreToolUse", "PostToolUse"):
+        tool = event.get("toolCall")
+        if not isinstance(tool, dict) or tool.get("name") != "ask_question":
+            return
+        request_id = tool.get("id")
+        if not isinstance(request_id, str) or not request_id:
+            step = event.get("stepIdx")
+            if type(step) is not int:
+                return
+            request_id = str(step)
+        _notify_question("agy", state_dir, thread_id, identity, {
+            "type": "question-asked" if hook == "PreToolUse" else "question-resolved",
+            "request_id": request_id,
+            "cwd": cwd,
+        })
+    elif hook == "Stop" and event.get("fullyIdle") is True:
+        for path in Path(state_dir).glob(f"question-{thread_id}.*.json"):
+            question = _read_json_file(path)
+            if question and (question.get("emacs_instance_id"), question.get("terminal_id")) == identity:
+                _mark_question_resolved(path, question)
+        if event.get("terminationReason") in ("NO_TOOL_CALL", "model_stop") and not event.get("error"):
+            _notify("agy", state_dir, {
+                "type": "agent-turn-complete",
+                "thread_id": thread_id,
+                "turn_id": _agy_turn_id(event),
+                "cwd": cwd,
+            }, identity)
+
+
 def _bounded_context_text(value):
     if not isinstance(value, str):
         return None
@@ -204,31 +314,9 @@ def _last_user_message(value):
     return None
 
 
-def main():
-    provider, configured_state_dir, payload_arg, provider_explicit = _parse_args()
-    payload = _read_payload(payload_arg)
-    if not payload:
-        return 0
-
-    try:
-        event = json.loads(payload)
-    except json.JSONDecodeError:
-        return 0
-
-    if not isinstance(event, dict):
-        return 0
-
-    if not provider_explicit:
-        hook_source = _pick_any(event, "hook_source", "hookSource")
-        event_provider = _pick_any(event, "provider", "source")
-        if isinstance(hook_source, str) and hook_source.strip().lower() == "opencode-plugin":
-            provider = "opencode"
-        elif isinstance(event_provider, str):
-            provider = _normalize_provider(event_provider)
-
-    _debug_log(provider, payload, event)
-
-    if not _is_turn_complete(event):
+def _notify(provider, state_dir, event, identity):
+    question = event.get("type") in ("question-asked", "question-resolved")
+    if not question and not _is_turn_complete(event):
         return 0
 
     thread_id = _pick_any(
@@ -244,13 +332,11 @@ def main():
     if not thread_id:
         return 0
 
-    emacs_instance_id = os.environ.get("CODEX_ATTN_EMACS_INSTANCE_ID")
-    terminal_id = os.environ.get("CODEX_ATTN_TERMINAL_ID")
+    if question:
+        _notify_question(provider, state_dir, thread_id, identity, event)
+        return 0
 
-    state_dir = configured_state_dir
-    if not state_dir:
-        cache_home = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
-        state_dir = os.path.join(cache_home, provider, "threads")
+    emacs_instance_id, terminal_id = identity
     os.makedirs(state_dir, exist_ok=True)
 
     path = os.path.join(state_dir, f"{thread_id}.json")
@@ -337,14 +423,7 @@ def main():
 
     # Emacs removes pending files after viewing a turn, but keeps read receipts
     # separately so a late duplicate cannot recreate an already-read alert.
-    acknowledged = _read_json_file(
-        os.path.join(state_dir, "acknowledged", f"{thread_id}.json")
-    )
-    if (
-        turn_id is not None
-        and acknowledged
-        and turn_id in acknowledged.get("turn_ids", [])
-    ):
+    if _acknowledged(path, turn_id):
         return 0
 
     # Codex can deliver the same completed-turn notification more than once.
@@ -359,6 +438,41 @@ def main():
 
     _atomic_write_json(path, data)
     return 0
+
+
+def main():
+    provider, configured_state_dir, payload_arg, provider_explicit = _parse_args()
+    payload = _read_payload(payload_arg)
+    try:
+        event = json.loads(payload)
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(event, dict):
+        return 0
+
+    identity = (
+        os.environ.get("CODEX_ATTN_EMACS_INSTANCE_ID"),
+        os.environ.get("CODEX_ATTN_TERMINAL_ID"),
+    )
+    hook = event.get("hookEventName")
+    if provider == "agy" and hook in ("PreToolUse", "PostToolUse", "Stop"):
+        try:
+            _notify_agy(hook, configured_state_dir, event, identity)
+        except OSError as error:
+            print(f"codex-attn: {error}", file=sys.stderr)
+        print("{}" if hook == "PostToolUse" else '{"decision":"allow"}')
+        return 0
+
+    if not provider_explicit:
+        hook_source = _pick_any(event, "hook_source", "hookSource")
+        event_provider = _pick_any(event, "provider", "source")
+        if isinstance(hook_source, str) and hook_source.strip().lower() == "opencode-plugin":
+            provider = "opencode"
+        elif isinstance(event_provider, str):
+            provider = _normalize_provider(event_provider)
+
+    _debug_log(provider, payload, event)
+    return _notify(provider, _state_dir(provider, configured_state_dir), event, identity)
 
 
 if __name__ == "__main__":

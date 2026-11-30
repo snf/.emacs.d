@@ -119,7 +119,7 @@
 
 (ert-deftest codex-app-server-proxy-parses-ready-and-thread-events ()
   (let ((process (start-process "codex-proxy-parser-test" nil "true"))
-        ready thread attention)
+        ready thread attention questions)
     (unwind-protect
         (progn
           (process-put process 'codex-ready-callback
@@ -135,9 +135,18 @@
                          (setq attention (list thread-id turn-id))))
           (codex-app-server--proxy-handle-line
            process "{\"type\":\"attention\",\"thread_id\":\"thread-1\",\"turn_id\":\"turn-1\"}")
+          (codex-app-server--proxy-handle-line
+           process "{\"type\":\"question-asked\",\"thread_id\":\"thread-1\",\"request_id\":\"request-1\"}")
+          (codex-app-server-proxy-set-question-callback
+           process (lambda (&rest event) (push event questions)))
+          (codex-app-server--proxy-handle-line
+           process "{\"type\":\"question-resolved\",\"thread_id\":\"thread-1\",\"request_id\":\"request-1\"}")
           (should (equal ready "ws://127.0.0.1:1"))
           (should (equal thread "thread-1"))
-          (should (equal attention '("thread-1" "turn-1"))))
+          (should (equal attention '("thread-1" "turn-1")))
+          (should (equal (nreverse questions)
+                         '(("question-asked" "thread-1" "request-1")
+                           ("question-resolved" "thread-1" "request-1")))))
       (when (process-live-p process)
         (delete-process process)))))
 

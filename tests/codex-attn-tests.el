@@ -17,6 +17,9 @@
 (add-to-list 'load-path (expand-file-name "../lisp" (file-name-directory (or load-file-name buffer-file-name))))
 (require 'codex-attn)
 
+(defconst codex-attn-test--config-directory
+  (expand-file-name "../" (file-name-directory (or load-file-name buffer-file-name))))
+
 (defmacro codex-attn-test--with-buffers (specs &rest body)
   "Create temporary terminal buffers described by SPECS, then run BODY.
 
@@ -53,10 +56,12 @@ the new buffer, using `ghostel-mode' unless MODE is supplied."
           (codex-attn-state-dir (expand-file-name "codex/threads" root))
           (codex-attn-opencode-state-dir (expand-file-name "opencode/threads" root))
           (codex-attn-omp-state-dir (expand-file-name "omp/threads" root))
+          (codex-attn-agy-state-dir (expand-file-name "agy/threads" root))
           (codex-attn-providers
            `((codex :state-dir ,codex-attn-state-dir :buffer-prefix "*codex: ")
              (opencode :state-dir ,codex-attn-opencode-state-dir :buffer-prefix "*opencode: ")
-             (omp :state-dir ,codex-attn-omp-state-dir :buffer-prefix "*omp: ")))
+             (omp :state-dir ,codex-attn-omp-state-dir :buffer-prefix "*omp: ")
+             (agy :state-dir ,codex-attn-agy-state-dir :buffer-prefix "*agy: ")))
           (codex-attn--emacs-instance-id "test-emacs")
           (codex-attn--pending-sessions nil)
           (codex-attn--actionable-session-list nil)
@@ -71,6 +76,7 @@ the new buffer, using `ghostel-mode' unless MODE is supplied."
            (make-directory codex-attn-state-dir t)
            (make-directory codex-attn-opencode-state-dir t)
            (make-directory codex-attn-omp-state-dir t)
+           (make-directory codex-attn-agy-state-dir t)
            ,@body)
        (delete-directory root t))))
 
@@ -90,6 +96,58 @@ the new buffer, using `ghostel-mode' unless MODE is supplied."
       ((buf "*codex: repo*" "/tmp/codex-attn-test/" ghostel-mode))
     (should (eq (codex-attn--buffer-provider buf) 'codex))
     (should (codex-attn--provider-terminal-buffer-p buf 'codex))))
+
+(ert-deftest codex-attn-agy-questions-prioritize-and-clear-on-visit ()
+  (codex-attn-test--with-state
+    (codex-attn-test--with-buffers
+        ((agy "*agy: same-project*" "/tmp/")
+         (other "*agy: same-project*" "/tmp/"))
+      (let* ((question-fields (list :request_id "question-1" :type "question-asked"
+                                    :emacs_instance_id codex-attn--emacs-instance-id
+                                    :terminal_id (buffer-local-value 'codex-attn-terminal-id agy)))
+             (question (apply #'codex-attn-test--write-state
+                              codex-attn-agy-state-dir "thread-question" question-fields)))
+        (codex-attn-test--write-state
+         codex-attn-agy-state-dir "thread-complete" :turn_id "turn-1"
+         :emacs_instance_id codex-attn--emacs-instance-id
+         :terminal_id (buffer-local-value 'codex-attn-terminal-id other))
+        (let ((first (car (codex-attn-pending-sessions 'fifo))))
+          (should (eq (codex-attn--buffer-for-session first) agy))
+          (should (codex-attn-buffer-waiting-for-answer-p agy))
+          (should-not (codex-attn-buffer-waiting-for-answer-p other)))
+        (save-window-excursion
+          (switch-to-buffer agy)
+          (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
+            (codex-attn--refresh)))
+        (should-not (file-exists-p question))
+        (should (codex-attn--turn-acknowledged-p question "question-1"))
+        (apply #'codex-attn-test--write-state codex-attn-agy-state-dir "thread-question" question-fields)
+        (codex-attn--refresh)
+        (should-not (codex-attn-buffer-needs-attention-p agy))
+        (should (codex-attn-buffer-needs-attention-p other))))))
+
+(ert-deftest codex-attn-shared-notifier-keeps-resolved-question-unread ()
+  (codex-attn-test--with-state
+    (codex-attn-test--with-buffers
+        ((buf "*codex: question*" "/tmp/"))
+      (let ((user-emacs-directory codex-attn-test--config-directory))
+        (codex-attn-notify-question buf "question-asked" "thread-1" "request-1")
+        (codex-attn--refresh)
+        (should (codex-attn-buffer-waiting-for-answer-p buf))
+        (codex-attn-notify-question buf "question-resolved" "thread-1" "request-1")
+        (codex-attn--refresh)
+        (should (codex-attn-buffer-needs-attention-p buf))
+        (should-not (codex-attn-buffer-waiting-for-answer-p buf))
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
+            (codex-attn--refresh)))
+        (codex-attn-notify-question buf "question-asked" "thread-1" "request-1")
+        (codex-attn--refresh)
+        (should-not (codex-attn-buffer-needs-attention-p buf))
+        (codex-attn-notify-question buf "question-asked" "thread-1" "request-2")
+        (codex-attn--refresh)
+        (should (codex-attn-buffer-waiting-for-answer-p buf))))))
 
 (ert-deftest codex-attn-recognizes-opencode-ghostel-buffer ()
   (codex-attn-test--with-buffers
@@ -422,7 +480,7 @@ the new buffer, using `ghostel-mode' unless MODE is supplied."
                      (lambda (&rest _) 'test-watch))
                     ((symbol-function 'file-notify-rm-watch) #'ignore))
             (codex-attn--start-watch)
-            (should (= 3 (length codex-attn--watches)))
+            (should (= 4 (length codex-attn--watches)))
             (should (timerp codex-attn--poll-timer)))
         (codex-attn--stop-watch)))))
 
