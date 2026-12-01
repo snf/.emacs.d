@@ -1,7 +1,7 @@
 ;;; codex-attn.el --- Agent terminal attention indicator -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Modeline indicator and session jumping for completed turns and questions.
+;; Modeline indicator and session jumping for completed turns, failures, and questions.
 
 ;;; Code:
 
@@ -600,6 +600,7 @@ identifies the completed turn."
           :emacs_instance_id (and emacs-instance-id (format "%s" emacs-instance-id))
           :terminal_id (and terminal-id (format "%s" terminal-id))
           :last_assistant_message (and last-msg (format "%s" last-msg))
+          :error (plist-get data :error)
           :pending_since pending-since
           :last_event_ts last-event-ts
           :type event-type
@@ -870,6 +871,8 @@ identifies the completed turn."
          (cwd (or (plist-get session :cwd) ""))
          (msg (cond ((codex-attn--question-open-p session) "Waiting for answer")
                     ((plist-get session :request_id) "Question resolved")
+                    ((equal (plist-get session :type) "agent-turn-failed")
+                     (format "Failed: %s" (or (plist-get session :error) "Execution error")))
                     (t (or (plist-get session :last_assistant_message) ""))))
          (short-thread (if (> (length thread) 8) (substring thread 0 8) thread))
          (short-cwd (if (string-empty-p cwd) "" (abbreviate-file-name cwd)))

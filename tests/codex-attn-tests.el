@@ -126,6 +126,37 @@ the new buffer, using `ghostel-mode' unless MODE is supplied."
         (should-not (codex-attn-buffer-needs-attention-p agy))
         (should (codex-attn-buffer-needs-attention-p other))))))
 
+(ert-deftest codex-attn-agy-failure-appears-in-attention-and-clears-on-visit ()
+  (codex-attn-test--with-state
+    (codex-attn-test--with-buffers
+        ((agy "*agy: failure-project*" "/tmp/"))
+      (let* ((error-text "NOT_FOUND (code 404): Requested entity was not found.")
+             (terminal-id (buffer-local-value 'codex-attn-terminal-id agy))
+             (process-environment (codex-attn--environment-with-identity
+                                   process-environment terminal-id))
+             (transcript (expand-file-name "transcript.jsonl" root))
+             (failure (expand-file-name "failure-agy-thread.json" codex-attn-agy-state-dir)))
+        (write-region "" nil transcript)
+        (with-temp-buffer
+          (insert (json-encode
+                   (list :hookEventName "Stop" :conversationId "agy-thread"
+                         :terminationReason "ERROR" :error error-text
+                         :transcriptPath transcript :fullyIdle :json-false)))
+          (should (zerop (call-process-region
+                          (point-min) (point-max) "python3" nil nil nil
+                          (expand-file-name "codex-notify.py" codex-attn-test--config-directory)
+                          "--provider" "agy" "--state-dir" codex-attn-agy-state-dir))))
+        (let ((session (car (codex-attn-pending-sessions 'fifo))))
+          (should (eq (codex-attn--buffer-for-session session) agy))
+          (should (codex-attn-buffer-needs-attention-p agy))
+          (should (string-match-p "Failed: NOT_FOUND" (codex-attn--format-session session)))
+          (save-window-excursion
+            (switch-to-buffer agy)
+            (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
+              (codex-attn--refresh)))
+          (should-not (file-exists-p failure))
+          (should (codex-attn--turn-acknowledged-p failure (plist-get session :turn_id))))))))
+
 (ert-deftest codex-attn-shared-notifier-keeps-resolved-question-unread ()
   (codex-attn-test--with-state
     (codex-attn-test--with-buffers

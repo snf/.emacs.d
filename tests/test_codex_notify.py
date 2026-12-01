@@ -109,6 +109,47 @@ class CodexNotifyTests(unittest.TestCase):
         self.assertEqual(second["terminal_id"], "terminal-1")
         self.assertFalse(self.agy_context_dir.exists())
 
+    def test_agy_failed_turn_queues_attention_without_waiting_for_idle(self):
+        transcript = Path(self.tmp.name) / "transcript.jsonl"
+        transcript.write_text('{"type":"PLANNER_RESPONSE","content":"Earlier reply"}\n')
+        completion_fields = {"transcriptPath": str(transcript), "fullyIdle": True}
+        self.agy_hook("Stop", terminationReason="NO_TOOL_CALL", **completion_fields)
+        context_path = self.agy_context_dir / "agy-conversation.json"
+        previous_context = context_path.read_bytes()
+        with transcript.open("a") as stream:
+            stream.write('{"type":"USER_INPUT","content":"Follow up"}\n')
+
+        error = "NOT_FOUND (code 404): Requested entity was not found."
+        failure_fields = {
+            **completion_fields, "fullyIdle": False, "terminationReason": "ERROR",
+            "error": error, "cwd": "/tmp/project",
+        }
+        self.agy_hook("Stop", **failure_fields)
+        path = self.state_dir / "failure-agy-conversation.json"
+        failure = json.loads(path.read_text())
+        self.assertEqual(failure["type"], "agent-turn-failed")
+        self.assertEqual(failure["error"], error)
+        self.assertEqual(failure["terminal_id"], "terminal-1")
+        self.assertEqual(failure["cwd"], "/tmp/project")
+        self.assertEqual(context_path.read_bytes(), previous_context)
+        self.agy_hook("Stop", **{**failure_fields, "fullyIdle": True})
+        self.assertEqual(json.loads(path.read_text()), failure)
+
+        self.agy_hook("Stop", terminationReason="NO_TOOL_CALL", **completion_fields)
+        self.assertEqual(json.loads(path.read_text()), failure)
+        self.assertEqual(self.read("agy-conversation")["type"], "agent-turn-complete")
+
+        receipt = self.state_dir / "acknowledged" / path.name
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps({"turn_ids": [failure["turn_id"]]}))
+        path.unlink()
+        self.agy_hook("Stop", **failure_fields)
+        self.assertFalse(path.exists())
+
+    def test_agy_explicit_cancellation_does_not_queue_a_failure(self):
+        self.agy_hook("Stop", fullyIdle=True, terminationReason="USER_CANCELED", error="Canceled")
+        self.assertFalse(self.state_dir.exists())
+
     def test_agy_completion_persists_transcript_context_and_resolves_full_content(self):
         logs_dir = Path(self.tmp.name) / "logs"
         logs_dir.mkdir()

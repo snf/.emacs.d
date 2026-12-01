@@ -167,7 +167,7 @@ def _atomic_write_json(path, data):
             pass
 
 
-def _same_completed_turn(old, data):
+def _same_turn(old, data):
     turn_id = data.get("turn_id")
     return (
         turn_id is not None
@@ -361,12 +361,30 @@ def _notify_agy(hook, configured_state_dir, event, identity):
             "request_id": request_id,
             "cwd": cwd,
         })
-    elif hook == "Stop" and event.get("fullyIdle") is True:
-        for path in Path(state_dir).glob(f"question-{thread_id}.*.json"):
-            question = _read_json_file(path)
-            if question and (question.get("emacs_instance_id"), question.get("terminal_id")) == identity:
-                _mark_question_resolved(path, question)
-        if event.get("terminationReason") in ("NO_TOOL_CALL", "model_stop") and not event.get("error"):
+    elif hook == "Stop":
+        fully_idle = event.get("fullyIdle") is True
+        if fully_idle:
+            for path in Path(state_dir).glob(f"question-{thread_id}.*.json"):
+                question = _read_json_file(path)
+                if question and (
+                    question.get("emacs_instance_id"), question.get("terminal_id")
+                ) == identity:
+                    _mark_question_resolved(path, question)
+
+        reason = event.get("terminationReason")
+        if reason in ("USER_CANCELED", "CANCELED"):
+            return
+        error = event.get("error")
+        error = error.strip() if isinstance(error, str) else ""
+        if reason == "ERROR" or error:
+            _notify("agy", state_dir, {
+                "type": "agent-turn-failed",
+                "thread_id": thread_id,
+                "turn_id": _agy_turn_id(event),
+                "cwd": cwd,
+                "error": error or "Antigravity stopped with an execution error.",
+            }, identity)
+        elif fully_idle and reason in ("NO_TOOL_CALL", "model_stop"):
             last_user_message, last_assistant_message = _agy_transcript_context(
                 event.get("transcriptPath")
             )
@@ -411,7 +429,8 @@ def _last_user_message(value):
 
 def _notify(provider, state_dir, event, identity):
     question = event.get("type") in ("question-asked", "question-resolved")
-    if not question and not _is_turn_complete(event):
+    failed = provider == "agy" and event.get("type") == "agent-turn-failed"
+    if not (question or failed or _is_turn_complete(event)):
         return 0
 
     thread_id = _pick_any(
@@ -424,7 +443,7 @@ def _notify(provider, state_dir, event, identity):
         "sessionID",
         "id",
     )
-    if not thread_id:
+    if not thread_id or (failed and not _valid_thread_id(thread_id)):
         return 0
 
     if question:
@@ -434,7 +453,9 @@ def _notify(provider, state_dir, event, identity):
     emacs_instance_id, terminal_id = identity
     os.makedirs(state_dir, exist_ok=True)
 
-    path = os.path.join(state_dir, f"{thread_id}.json")
+    # A later successful turn can arrive before the user sees the failure.
+    filename = f"failure-{thread_id}.json" if failed else f"{thread_id}.json"
+    path = os.path.join(state_dir, filename)
     now = time.time()
     pending_since = now
     old = _read_json_file(path)
@@ -491,12 +512,14 @@ def _notify(provider, state_dir, event, identity):
         "emacs_instance_id": emacs_instance_id,
         "terminal_id": terminal_id,
     }
+    if failed:
+        data["error"] = _bounded_context_text(event.get("error"))
 
     # Attention files are deliberately deleted once Emacs displays their
     # thread.  Keep a separate per-thread record so integrations such as voice
     # follow-ups also include turns completed by mobile clients.
     context_dir = _context_dir(provider)
-    if context_dir and (provider == "codex" or data.get("last_assistant_message")):
+    if not failed and context_dir and (provider == "codex" or data.get("last_assistant_message")):
         context_path = os.path.join(context_dir, f"{thread_id}.json")
         context_old = _read_json_file(context_path)
         context_data = {
@@ -507,7 +530,7 @@ def _notify(provider, state_dir, event, identity):
         if (
             not isinstance(context_old, dict)
             or context_old.get("context_version") != 3
-            or not _same_completed_turn(context_old, context_data)
+            or not _same_turn(context_old, context_data)
         ):
             _atomic_write_json(context_path, context_data)
 
@@ -516,13 +539,13 @@ def _notify(provider, state_dir, event, identity):
     if _acknowledged(path, turn_id):
         return 0
 
-    # Codex can deliver the same completed-turn notification more than once.
+    # Hooks can deliver the same turn notification more than once.
     # Avoid rewriting the file in that case: besides needless I/O, every replace
     # wakes Emacs' file watcher.  A missing turn id is not safe to deduplicate.
     if (
         isinstance(old, dict)
         and old.get("state_version") == 3
-        and _same_completed_turn(old, data)
+        and _same_turn(old, data)
     ):
         return 0
 
