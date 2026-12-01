@@ -374,6 +374,208 @@
         (should-error (codex-voice-dictate-followup) :type 'user-error)
         (should-not codex-voice--capture)))))
 
+(defmacro codex-voice-test--with-agy-target (&rest body)
+  "Run BODY in an isolated Antigravity Ghostel buffer with saved context."
+  (declare (indent 0) (debug t))
+  `(let* ((root (make-temp-file "codex-voice-agy-test-" t))
+          (codex-voice-agy-context-dir root)
+          (codex-attn-providers
+           '((codex :buffer-prefix "*codex: ")
+             (agy :buffer-prefix "*agy: ")))
+          (buffer (generate-new-buffer "*agy: voice-test*")))
+     (unwind-protect
+         (with-current-buffer buffer
+           (ghostel-mode)
+           (setq-local codex-attn-terminal-id "terminal-agy")
+           (setq-local codex-attn-thread-id "conv-agy")
+           (with-temp-file (expand-file-name "conv-agy.json" root)
+             (insert
+              (json-encode
+               '((thread_id . "conv-agy")
+                 (provider . "agy")
+                 (terminal_id . "terminal-agy")
+                 (last_user_message . "Which model tier should we use?")
+                 (last_assistant_message . "Choose Hydrogen or Neon.")))))
+           ,@body)
+       (when (buffer-live-p buffer)
+         (kill-buffer buffer))
+       (delete-directory root t))))
+
+(ert-deftest codex-voice-agy-reads-saved-context-and-falls-back-to-live-terminal ()
+  (codex-voice-test--with-agy-target
+    (should (eq (codex-voice--prepare-target (current-buffer)) 'agy))
+    (let ((context (codex-voice--read-context (current-buffer))))
+      (should (equal (plist-get context :provider) "agy"))
+      (should (equal (plist-get context :thread_id) "conv-agy"))
+      (should (equal (plist-get context :last_assistant_message)
+                     "Choose Hydrogen or Neon.")))
+    (delete-file (codex-voice--context-file (current-buffer)))
+    (erase-buffer)
+    (insert "Live Antigravity terminal output.")
+    (let ((context (codex-voice--read-context (current-buffer))))
+      (should (equal (plist-get context :context_version) 0))
+      (should (equal (plist-get context :provider) "agy"))
+      (should (equal (plist-get context :last_assistant_message)
+                     "Live Antigravity terminal output.")))))
+
+(ert-deftest codex-voice-agy-prompt-uses-antigravity-context ()
+  (codex-voice-test--with-agy-target
+    (let ((prompt
+           (codex-voice--formatter-prompt
+            (codex-voice--read-context (current-buffer))
+            "Usemos Hydrogen con esfuerzo extra alto"
+            'agy)))
+      (should (string-match-p "existing Antigravity conversation" prompt))
+      (should (string-match-p "last_antigravity_message" prompt))
+      (should (string-match-p "Choose Hydrogen or Neon" prompt))
+      (should (string-match-p "Usemos Hydrogen" prompt)))))
+
+(ert-deftest codex-voice-agy-uses-hydrogen-medium-and-strict-isolation ()
+  (let* ((command (codex-voice--formatter-command 'agy))
+         (settings-raw (cadr (member "--settings" command)))
+         (json-object-type 'plist)
+         (json-key-type 'keyword)
+         (json-false nil)
+         (settings (json-read-from-string settings-raw)))
+    (should (equal (car command) codex-voice-agy-program))
+    (should (equal (cadr (member "--input-format" command)) "text"))
+    (should (equal (cadr (member "--output-format" command)) "json"))
+    (should (member "--disable-slash-commands" command))
+    (should (member "--sandbox" command))
+    (should (equal (cadr (member "--model" command)) "gemini-4-hydrogen-medium"))
+    (should-not (member "--effort" command))
+    (should (equal (plist-get settings :toolPermission) "strict"))
+    (should (eq (plist-get settings :allowNonWorkspaceAccess) nil)))
+  (let ((codex-voice-agy-reasoning-effort "high"))
+    (should (equal (cadr (member "--effort"
+                                 (codex-voice--formatter-command 'agy)))
+                   "high"))))
+
+(ert-deftest codex-voice-agy-formatter-delivers-json-response-cleans-up-and-isolates-env ()
+  (codex-voice-test--with-agy-target
+    (let* ((fake-agy (expand-file-name "fake-agy" root))
+           (env-log (expand-file-name "env.log" root))
+           (cleanup-log (expand-file-name "cleanup.log" root))
+           (codex-voice--formatter-processes nil)
+           (process-environment
+            (append '("CODEX_ATTN_EMACS_INSTANCE_ID=emacs-leak"
+                      "CODEX_ATTN_TERMINAL_ID=terminal-leak")
+                    process-environment))
+           pasted
+           submitted)
+      (with-temp-file fake-agy
+        (insert
+         (format "#!/bin/sh
+if [ \"$1\" = \"conversations\" ]; then
+  printf '%%s\\n' \"$*\" >> %s
+  exit 0
+fi
+printf 'TERM=%%s INST=%%s PWD=%%s\\n' \"${CODEX_ATTN_TERMINAL_ID:-}\" \"${CODEX_ATTN_EMACS_INSTANCE_ID:-}\" \"$(pwd)\" > %s
+cat >/dev/null
+printf '%%s\\n' '{\"conversation_id\":\"ephemeral-agy-1\",\"status\":\"SUCCESS\",\"response\":\"Use Hydrogen xhigh.\\n\"}'
+"
+                 (shell-quote-argument cleanup-log)
+                 (shell-quote-argument env-log))))
+      (set-file-modes fake-agy #o700)
+      (let ((codex-voice-agy-program fake-agy)
+            (codex-voice-agy-cleanup-ephemeral t))
+        (cl-letf (((symbol-function 'ghostel-paste-string)
+                   (lambda (text) (setq pasted text)))
+                  ((symbol-function 'ghostel-send-key)
+                   (lambda (&rest _) (setq submitted t))))
+          (let ((process
+                 (codex-voice--start-formatter
+                  (current-buffer)
+                  (codex-voice--read-context (current-buffer))
+                  "Usemos Hydrogen"
+                  t)))
+            (while (process-live-p process)
+              (accept-process-output process 0.1))
+            (accept-process-output nil 0.1))))
+      (should (equal pasted "Use Hydrogen xhigh."))
+      (should submitted)
+      (with-temp-buffer
+        (insert-file-contents env-log)
+        (should (string-match-p "TERM= INST= " (buffer-string))))
+      (let ((deadline (+ (float-time) 2.0)))
+        (while (and (not (file-exists-p cleanup-log))
+                    (< (float-time) deadline))
+          (accept-process-output nil 0.05)))
+      (should (file-exists-p cleanup-log))
+      (with-temp-buffer
+        (insert-file-contents cleanup-log)
+        (should (string-match-p
+                 "conversations clean --yes ephemeral-agy-1"
+                 (buffer-string)))))))
+
+(ert-deftest codex-voice-agy-formatter-surfaces-json-errors-and-cleans-up ()
+  (codex-voice-test--with-agy-target
+    (let* ((fake-agy (expand-file-name "fake-agy-err" root))
+           (cleanup-log (expand-file-name "cleanup-err.log" root))
+           (codex-voice--formatter-processes nil)
+           displayed
+           last-message
+           error-buffer)
+      (with-temp-file fake-agy
+        (insert
+         (format "#!/bin/sh
+if [ \"$1\" = \"conversations\" ]; then
+  printf '%%s\\n' \"$*\" >> %s
+  exit 0
+fi
+cat >/dev/null
+printf '{\"conversation_id\":\"ephemeral-err-2\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"model unavailable\"}\\n'
+exit 1
+"
+                 (shell-quote-argument cleanup-log))))
+      (set-file-modes fake-agy #o700)
+      (unwind-protect
+          (let ((codex-voice-agy-program fake-agy)
+                (codex-voice-agy-cleanup-ephemeral t))
+            (cl-letf (((symbol-function 'ghostel-paste-string)
+                       (lambda (&rest _) (ert-fail "Errored formatter must not deliver")))
+                      ((symbol-function 'display-buffer)
+                       (lambda (buf &rest _) (setq displayed buf)))
+                      ((symbol-function 'message)
+                       (lambda (fmt &rest args)
+                         (setq last-message (apply #'format fmt args)))))
+              (let ((process
+                     (codex-voice--start-formatter
+                      (current-buffer)
+                      (codex-voice--read-context (current-buffer))
+                      "hola"
+                      t)))
+                (setq error-buffer (process-get process 'codex-voice-error-buffer))
+                (while (process-live-p process)
+                  (accept-process-output process 0.1))
+                (accept-process-output nil 0.1)))
+            (should (eq displayed error-buffer))
+            (should (string-match-p "Antigravity voice formatter failed: model unavailable"
+                                    last-message))
+            (with-current-buffer error-buffer
+              (should (string-match-p "model unavailable" (buffer-string))))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (not (file-exists-p cleanup-log))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05)))
+            (should (file-exists-p cleanup-log)))
+        (when (buffer-live-p error-buffer)
+          (kill-buffer error-buffer))))))
+
+(ert-deftest codex-voice-agy-review-mode-and-provider-mismatch ()
+  (codex-voice-test--with-agy-target
+    (let (pasted submitted)
+      (cl-letf (((symbol-function 'ghostel-paste-string)
+                 (lambda (text) (setq pasted text)))
+                ((symbol-function 'ghostel-send-key)
+                 (lambda (&rest _) (setq submitted t))))
+        (codex-voice--deliver (current-buffer) "Review Antigravity" nil 'agy)
+        (should (equal pasted "Review Antigravity"))
+        (should-not submitted)
+        (should-error
+         (codex-voice--deliver (current-buffer) "Wrong provider" t 'codex)
+         :type 'user-error)))))
+
 (provide 'codex-voice-tests)
 
 ;;; codex-voice-tests.el ends here

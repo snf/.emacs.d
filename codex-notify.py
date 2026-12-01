@@ -233,6 +233,96 @@ def _notify_question(provider, state_dir, thread_id, identity, event):
         })
 
 
+def _context_dir(provider):
+    if provider == "codex":
+        configured = os.environ.get("CODEX_CONTEXT_STATE_DIR")
+    elif provider == "agy":
+        configured = os.environ.get("AGY_CONTEXT_STATE_DIR")
+    else:
+        return None
+    if configured:
+        return configured
+    cache_home = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+    return os.path.join(cache_home, provider, "contexts")
+
+
+def _agy_extract_user_request(text):
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, re.DOTALL)
+    extracted = match.group(1) if match else text
+    extracted = extracted.strip()
+    return extracted or None
+
+
+def _agy_read_full_content(transcript_path, line_index, step_index):
+    full_path = transcript_path.with_name("transcript_full.jsonl")
+    if not full_path.is_file():
+        return None
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as stream:
+            for idx, line in enumerate(stream):
+                if idx != line_index:
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    return None
+                if step_index is not None and obj.get("step_index") not in (None, step_index):
+                    return None
+                content = obj.get("content")
+                return content if isinstance(content, str) else None
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _agy_transcript_context(transcript_path):
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return None, None
+    path = Path(transcript_path).expanduser()
+    last_user = None
+    last_assistant = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for idx, line in enumerate(stream):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                entry_type = obj.get("type")
+                content = obj.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                if entry_type == "USER_INPUT" and obj.get("source") in (None, "USER_EXPLICIT"):
+                    last_user = (idx, obj)
+                elif entry_type == "PLANNER_RESPONSE":
+                    last_assistant = (idx, obj)
+    except OSError:
+        return None, None
+
+    def resolve_content(entry):
+        if entry is None:
+            return None
+        idx, obj = entry
+        content = obj.get("content")
+        truncated = obj.get("truncated_fields")
+        if isinstance(truncated, list) and "content" in truncated:
+            full_content = _agy_read_full_content(path, idx, obj.get("step_index"))
+            if isinstance(full_content, str) and full_content.strip():
+                content = full_content
+        return content
+
+    user_text = _agy_extract_user_request(resolve_content(last_user))
+    assistant_raw = resolve_content(last_assistant)
+    assistant_text = assistant_raw.strip() if isinstance(assistant_raw, str) and assistant_raw.strip() else None
+    return _bounded_context_text(user_text), _bounded_context_text(assistant_text)
+
+
 def _agy_turn_id(event):
     # agy can reuse executionNum on consecutive turns. The transcript position
     # distinguishes them without reading the conversation's contents.
@@ -277,11 +367,16 @@ def _notify_agy(hook, configured_state_dir, event, identity):
             if question and (question.get("emacs_instance_id"), question.get("terminal_id")) == identity:
                 _mark_question_resolved(path, question)
         if event.get("terminationReason") in ("NO_TOOL_CALL", "model_stop") and not event.get("error"):
+            last_user_message, last_assistant_message = _agy_transcript_context(
+                event.get("transcriptPath")
+            )
             _notify("agy", state_dir, {
                 "type": "agent-turn-complete",
                 "thread_id": thread_id,
                 "turn_id": _agy_turn_id(event),
                 "cwd": cwd,
+                "input_messages": last_user_message,
+                "last_assistant_message": last_assistant_message,
             }, identity)
 
 
@@ -400,13 +495,8 @@ def _notify(provider, state_dir, event, identity):
     # Attention files are deliberately deleted once Emacs displays their
     # thread.  Keep a separate per-thread record so integrations such as voice
     # follow-ups also include turns completed by mobile clients.
-    if provider == "codex":
-        context_dir = os.environ.get("CODEX_CONTEXT_STATE_DIR")
-        if not context_dir:
-            cache_home = os.environ.get(
-                "XDG_CACHE_HOME", os.path.expanduser("~/.cache")
-            )
-            context_dir = os.path.join(cache_home, "codex", "contexts")
+    context_dir = _context_dir(provider)
+    if context_dir and (provider == "codex" or data.get("last_assistant_message")):
         context_path = os.path.join(context_dir, f"{thread_id}.json")
         context_old = _read_json_file(context_path)
         context_data = {

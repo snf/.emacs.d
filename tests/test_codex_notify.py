@@ -17,11 +17,13 @@ class CodexNotifyTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmp.name) / "attention"
         self.context_dir = Path(self.tmp.name) / "contexts"
+        self.agy_context_dir = Path(self.tmp.name) / "agy-contexts"
         self.env = os.environ.copy()
         self.env.update(
             {
                 "CODEX_ATTN_STATE_DIR": str(self.state_dir),
                 "CODEX_CONTEXT_STATE_DIR": str(self.context_dir),
+                "AGY_CONTEXT_STATE_DIR": str(self.agy_context_dir),
                 "CODEX_ATTN_EMACS_INSTANCE_ID": "emacs-1",
                 "CODEX_ATTN_TERMINAL_ID": "terminal-1",
             }
@@ -105,6 +107,104 @@ class CodexNotifyTests(unittest.TestCase):
         second = json.loads(completion.read_text())
         self.assertNotEqual(first["turn_id"], second["turn_id"])
         self.assertEqual(second["terminal_id"], "terminal-1")
+        self.assertFalse(self.agy_context_dir.exists())
+
+    def test_agy_completion_persists_transcript_context_and_resolves_full_content(self):
+        logs_dir = Path(self.tmp.name) / "logs"
+        logs_dir.mkdir()
+        transcript = logs_dir / "transcript.jsonl"
+        transcript_full = logs_dir / "transcript_full.jsonl"
+        compact_entries = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nOlder question\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Older answer",
+            },
+            {
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nCompare option A and option B\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_file", "args": {}}],
+            },
+            {
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Truncated preview...",
+                "truncated_fields": ["content"],
+            },
+        ]
+        full_entries = [
+            *compact_entries[:-1],
+            {
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Full recommendation: choose option A for lower latency.",
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(e) for e in compact_entries) + "\n")
+        transcript_full.write_text("\n".join(json.dumps(e) for e in full_entries) + "\n")
+
+        self.agy_hook(
+            "Stop",
+            fullyIdle=True,
+            terminationReason="NO_TOOL_CALL",
+            transcriptPath=str(transcript),
+        )
+        self.assertFalse(self.context_dir.exists())
+        context = json.loads((self.agy_context_dir / "agy-conversation.json").read_text())
+        self.assertEqual(context["provider"], "agy")
+        self.assertEqual(context["context_version"], 3)
+        self.assertEqual(context["thread_id"], "agy-conversation")
+        self.assertEqual(context["terminal_id"], "terminal-1")
+        self.assertEqual(context["last_user_message"], "Compare option A and option B")
+        self.assertEqual(
+            context["last_assistant_message"],
+            "Full recommendation: choose option A for lower latency.",
+        )
+
+    def test_agy_completion_bounds_long_transcript_messages(self):
+        transcript = Path(self.tmp.name) / "long-transcript.jsonl"
+        entries = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": f"<USER_REQUEST>\n{'U' * 30_000}\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "A" * 30_000,
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+        self.agy_hook(
+            "Stop",
+            fullyIdle=True,
+            terminationReason="model_stop",
+            transcriptPath=str(transcript),
+        )
+        context = json.loads((self.agy_context_dir / "agy-conversation.json").read_text())
+        self.assertEqual(len(context["last_user_message"]), 16_384)
+        self.assertEqual(len(context["last_assistant_message"]), 16_384)
+        self.assertIn("...[truncated]...", context["last_user_message"])
+        self.assertIn("...[truncated]...", context["last_assistant_message"])
 
     def test_copies_required_process_identity(self):
         self.notify(
