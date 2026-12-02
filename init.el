@@ -1491,8 +1491,39 @@ This also works from a `markdown-table-display-mode' buffer."
   (rust-mode-treesitter-derive t)
   :init
   (setq rust-indent-offset 4)
+  (defconst my/cargo-jobserver-fifo "/tmp/cargo-jobserver.fifo")
+  (defun my/cargo-jobserver-start (&optional reset)
+    "Start the shared Cargo GNU Make jobserver FIFO idempotently.
+When RESET is non-nil, recreate and re-seed the FIFO."
+    (let ((script (expand-file-name "scripts/cargo-jobserver.py" user-emacs-directory)))
+      (when (and (file-exists-p script)
+                 (executable-find "python3"))
+        (let* ((default-directory temporary-file-directory)
+               (args (append (list script "--fifo" my/cargo-jobserver-fifo)
+                             (when reset '("--reset"))))
+               (exit-code (apply #'call-process "python3" nil nil nil args)))
+          (if (eql exit-code 0)
+              (progn
+                (setenv "MAKEFLAGS"
+                        (concat "--jobserver-auth=fifo:" my/cargo-jobserver-fifo))
+                t)
+            (display-warning
+             'rust-mode
+             (format "cargo-jobserver.py failed with exit code %s" exit-code)
+             :warning)
+            nil)))))
+  (defun my/cargo-jobserver-reset ()
+    "Recreate and re-seed the shared Cargo jobserver FIFO."
+    (interactive)
+    (if (my/cargo-jobserver-start t)
+        (message "Reset Cargo jobserver FIFO: %s" my/cargo-jobserver-fifo)
+      (user-error "Failed to reset Cargo jobserver FIFO")))
   (setenv "CARGO_TARGET_DIR" "/tmp/cargo_build")
-  (setenv "CARGO_BUILD_JOBS" "5")
+  (setenv "CARGO_BUILD_JOBS" nil)
+  (setenv "RUST_TEST_THREADS" "4")
+  (setenv "MOLD_JOBS" "1")
+  (unless noninteractive
+    (my/cargo-jobserver-start))
   ;; (add-to-list 'auto-mode-alist '("\\.rs\\'" . rust-ts-mode))
   )
 
