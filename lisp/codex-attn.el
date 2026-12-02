@@ -1027,7 +1027,8 @@ repeating the command advances through the attention queue."
     (codex-attn--stop-blink)
     (setq codex-attn--visible-pending nil)
     (setq global-mode-string (delete codex-attn--modeline-entry global-mode-string))
-    (force-mode-line-update)))
+    (force-mode-line-update)
+    (run-hooks 'codex-attn-state-change-hook)))
 
 (provide 'codex-attn)
 

@@ -28,18 +28,33 @@ index 94a1cc0..8bce2bf 100644
  
    <body class="markdown-body">
 diff --git a/internal/server.go b/internal/server.go
-index 5113438..1de3464 100644
+index 5113438..a9639ad 100644
 --- a/internal/server.go
 +++ b/internal/server.go
-@@ -10,6 +10,7 @@ import (
+@@ -8,9 +8,13 @@ import (
+ 	"log"
+ 	"net/http"
  	"net/url"
++	"os"
  	"path"
++	"path/filepath"
  	"regexp"
 +	"slices"
  	"strings"
++	"sync"
  	"text/template"
  	"unicode"
-@@ -106,12 +107,12 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
+ 	"unicode/utf8"
+@@ -96,6 +100,8 @@ func (s *Server) Serve(file string) error {
+ 
+ func (s *Server) newHandler(dir http.Dir) http.Handler {
+ 	fileServer := http.FileServer(dir)
++	var absMu sync.RWMutex
++	allowedAbsImages := make(map[string]struct{})
+ 	mux := http.NewServeMux()
+ 	mux.Handle("/static/", http.FileServer(http.FS(defaults.StaticFiles)))
+ 
+@@ -106,16 +112,17 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
  			if err == nil && isFile {
  				setNoCacheHeaders(w)
  
@@ -54,7 +69,12 @@ index 5113438..1de3464 100644
  				if err != nil {
  					log.Fatal(err)
  					return
-@@ -123,6 +124,8 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
+ 				}
++				recordAbsoluteImagePaths(htmlContent, &absMu, allowedAbsImages)
+ 
+ 				err = serveTemplate(w, htmlStruct{
+ 					Content:      string(htmlContent),
+@@ -123,6 +130,8 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
  					CssCodeLight: getCssCode("github"),
  					CssCodeDark:  getCssCode("github-dark"),
  					Title:        html.EscapeString(s.pageTitle(r.URL.Path)),
@@ -63,7 +83,31 @@ index 5113438..1de3464 100644
  				})
  				if err != nil {
  					log.Fatal(err)
-@@ -166,6 +169,21 @@ type htmlStruct struct {
+@@ -132,10 +141,19 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
+ 			}
+ 		}
+ 
+-		isDirectory, err := isDirectory(dir, r.URL.Path)
+-		if err == nil && isDirectory {
+-			setNoCacheHeaders(w)
+-			stripCacheValidators(r)
++		if existsInDir(dir, r.URL.Path) {
++			isDirectory, err := isDirectory(dir, r.URL.Path)
++			if err == nil && isDirectory {
++				setNoCacheHeaders(w)
++				stripCacheValidators(r)
++			}
++			fileServer.ServeHTTP(w, r)
++			return
++		}
++
++		if absPath, ok := resolveAllowedAbsoluteImage(r.URL.Path, &absMu, allowedAbsImages); ok {
++			http.ServeFile(w, r, absPath)
++			return
+ 		}
+ 
+ 		fileServer.ServeHTTP(w, r)
+@@ -166,6 +184,96 @@ type htmlStruct struct {
  	CssCodeLight string
  	CssCodeDark  string
  	Title        string
@@ -71,7 +115,82 @@ index 5113438..1de3464 100644
 +	HasMermaid   bool
 +}
 +
-+var htmlClass = regexp.MustCompile(`(?i)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
++var (
++	htmlClass  = regexp.MustCompile(`(?i)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
++	htmlImgTag = regexp.MustCompile(`(?i)<img\b[^>]*>`)
++	htmlImgSrc = regexp.MustCompile(`(?i)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
++)
++
++func isAllowedImageExtension(p string) bool {
++	switch strings.ToLower(filepath.Ext(p)) {
++	case ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".bmp", ".ico":
++		return true
++	default:
++		return false
++	}
++}
++
++func recordAbsoluteImagePaths(content []byte, mu *sync.RWMutex, allowed map[string]struct{}) {
++	for _, tag := range htmlImgTag.FindAll(content, -1) {
++		match := htmlImgSrc.FindSubmatch(tag)
++		if match == nil {
++			continue
++		}
++		var raw string
++		for _, sub := range match[1:] {
++			if len(sub) > 0 {
++				raw = string(sub)
++				break
++			}
++		}
++		raw = strings.TrimSpace(html.UnescapeString(raw))
++		u, err := url.Parse(raw)
++		if err != nil || u.Scheme != "" || u.Host != "" {
++			continue
++		}
++		if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
++			continue
++		}
++		cleaned := filepath.Clean(u.Path)
++		if !filepath.IsAbs(cleaned) || !isAllowedImageExtension(cleaned) {
++			continue
++		}
++		mu.Lock()
++		allowed[cleaned] = struct{}{}
++		mu.Unlock()
++	}
++}
++
++func existsInDir(dir http.Dir, name string) bool {
++	file, err := dir.Open(name)
++	if err != nil {
++		return false
++	}
++	//nolint:errcheck
++	_ = file.Close()
++	return true
++}
++
++func resolveAllowedAbsoluteImage(reqPath string, mu *sync.RWMutex, allowed map[string]struct{}) (string, bool) {
++	if !strings.HasPrefix(reqPath, "/") || strings.HasPrefix(reqPath, "//") {
++		return "", false
++	}
++	cleaned := filepath.Clean(reqPath)
++	if !filepath.IsAbs(cleaned) || !isAllowedImageExtension(cleaned) {
++		return "", false
++	}
++	mu.RLock()
++	_, ok := allowed[cleaned]
++	mu.RUnlock()
++	if !ok {
++		return "", false
++	}
++	info, err := os.Stat(cleaned)
++	if err != nil || info.IsDir() {
++		return "", false
++	}
++	return cleaned, true
++}
 +
 +func hasMermaid(content []byte) bool {
 +	for _, match := range htmlClass.FindAllSubmatch(content, -1) {
@@ -86,10 +205,10 @@ index 5113438..1de3464 100644
  
  func (s *Server) pageTitle(filename string) string {
 diff --git a/internal/server_test.go b/internal/server_test.go
-index 44378bb..844ec9e 100644
+index 44378bb..e2e5075 100644
 --- a/internal/server_test.go
 +++ b/internal/server_test.go
-@@ -160,3 +160,43 @@ func TestFilenameTitleResponses(t *testing.T) {
+@@ -160,3 +160,132 @@ func TestFilenameTitleResponses(t *testing.T) {
  		})
  	}
  }
@@ -131,6 +250,95 @@ index 44378bb..844ec9e 100644
 +				}
 +			}
 +		})
++	}
++}
++
++func TestImageLookupPrefersServedDirThenReferencedAbsolutePath(t *testing.T) {
++	t.Parallel()
++
++	servedDir := t.TempDir()
++	extDir := t.TempDir()
++
++	// Image inside servedDir, referenced by absolute path.
++	sameDirImg := filepath.Join(servedDir, "chart1.png")
++	if err := os.WriteFile(sameDirImg, []byte("same-dir-png"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	// Image in another directory, referenced by absolute path.
++	extImg := filepath.Join(extDir, "chart 2.png")
++	if err := os.WriteFile(extImg, []byte("external-dir-png"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	// Unreferenced image and non-image secret outside servedDir must remain 404.
++	unrefImg := filepath.Join(extDir, "unreferenced.png")
++	if err := os.WriteFile(unrefImg, []byte("secret-img"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	secretTxt := filepath.Join(extDir, "secret.txt")
++	if err := os.WriteFile(secretTxt, []byte("top-secret"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	// Collision check: if a path exists inside servedDir, servedDir wins first.
++	collisionRel := filepath.Join(servedDir, "override.png")
++	if err := os.WriteFile(collisionRel, []byte("from-served-dir"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	md := "![c1](" + sameDirImg + ")\n\n![c2](" + strings.ReplaceAll(extImg, " ", "%20") + ")\n\n![sec](" + secretTxt + ")\n\n![ov](/override.png)\n"
++	if err := os.WriteFile(filepath.Join(servedDir, "report.md"), []byte(md), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	server := NewServer("localhost", 6419, false, false, false, NewParser())
++	handler := server.newHandler(http.Dir(servedDir))
++
++	// Render markdown first so referenced absolute image paths are recorded.
++	rec := httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/report.md", nil))
++	if rec.Code != http.StatusOK {
++		t.Fatalf("GET /report.md status = %d, want 200", rec.Code)
++	}
++
++	// 1. Relative lookup in servedDir still works.
++	rec = httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/chart1.png", nil))
++	if rec.Code != http.StatusOK || rec.Body.String() != "same-dir-png" {
++		t.Fatalf("relative /chart1.png = (%d, %q)", rec.Code, rec.Body.String())
++	}
++
++	// 2. ServedDir takes precedence over fallback.
++	rec = httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/override.png", nil))
++	if rec.Code != http.StatusOK || rec.Body.String() != "from-served-dir" {
++		t.Fatalf("servedDir /override.png = (%d, %q)", rec.Code, rec.Body.String())
++	}
++
++	// 3. Absolute path fallback works for referenced image inside servedDir.
++	rec = httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, sameDirImg, nil))
++	if rec.Code != http.StatusOK || rec.Body.String() != "same-dir-png" {
++		t.Fatalf("abs sameDirImg = (%d, %q)", rec.Code, rec.Body.String())
++	}
++
++	// 4. Absolute path fallback works for referenced image in another directory (with spaces).
++	rec = httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, strings.ReplaceAll(extImg, " ", "%20"), nil))
++	if rec.Code != http.StatusOK || rec.Body.String() != "external-dir-png" {
++		t.Fatalf("abs extImg = (%d, %q)", rec.Code, rec.Body.String())
++	}
++
++	// 5. Unreferenced image outside servedDir is rejected (404).
++	rec = httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, unrefImg, nil))
++	if rec.Code != http.StatusNotFound {
++		t.Fatalf("unreferenced image status = %d, want 404", rec.Code)
++	}
++
++	// 6. Non-image file referenced in <img> is rejected (404).
++	rec = httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, secretTxt, nil))
++	if rec.Code != http.StatusNotFound {
++		t.Fatalf("secret.txt status = %d, want 404", rec.Code)
 +	}
 +}
 diff --git a/pkg/mathjax/inline.go b/pkg/mathjax/inline.go

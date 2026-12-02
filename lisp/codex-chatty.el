@@ -28,6 +28,8 @@
 (defconst codex-chatty--script
   (expand-file-name "codex-chatty.py" (file-name-directory (or load-file-name buffer-file-name))))
 (defvar codex-chatty--session nil)
+(defvar codex-chatty-state-change-hook nil
+  "Hook run after the Chatty session changes state.")
 
 (defun codex-chatty--put (session key value)
   "Mutate shared SESSION without replacing its plist head."
@@ -54,6 +56,11 @@
        (process-live-p (plist-get codex-chatty--session :process))
        (not (plist-get codex-chatty--session :closed))))
 
+(defun codex-chatty-recording-p ()
+  "Return non-nil while the active Chatty session is recording."
+  (and (codex-chatty--active-p)
+       (plist-get codex-chatty--session :recording)))
+
 (defun codex-chatty--append (session text)
   (when-let* ((buffer (plist-get session :buffer)))
     (when (buffer-live-p buffer)
@@ -71,7 +78,8 @@
   (when (buffer-live-p (plist-get session :buffer))
     (with-current-buffer (plist-get session :buffer)
       (setq header-line-format
-            (format " Chatty: %s  |  C-c C-c: record/stop  |  C-c C-k: close" state)))))
+            (format " Chatty: %s  |  C-c C-c: record/stop  |  C-c C-k: close" state))))
+  (run-hooks 'codex-chatty-state-change-hook))
 
 (defun codex-chatty--send (session command &rest fields)
   (when (process-live-p (plist-get session :process))
@@ -263,8 +271,8 @@
           (user-error "Chatty is bound to another Codex thread; close it before opening this one"))
         (if (or (plist-get codex-chatty--session :recording)
                 (equal (plist-get codex-chatty--session :state) "Listening"))
-            (progn (codex-chatty--state codex-chatty--session "Transcribing")
-                   (codex-chatty--put codex-chatty--session :recording nil)
+            (progn (codex-chatty--put codex-chatty--session :recording nil)
+                   (codex-chatty--state codex-chatty--session "Transcribing")
                    (codex-chatty--send codex-chatty--session "stop_recording"))
           (codex-chatty--check-microphone-owner)
           (codex-chatty--send codex-chatty--session "start_recording")))

@@ -2202,7 +2202,8 @@ See `find-name-arg' to customize the arguments."
   :defer nil
   :bind (("C-x C-a" . codex-attn-jump-most-recent))
   :config
-  (codex-attn-mode 1))
+  (codex-attn-mode 1)
+  (require 'agent-status))
 
 (use-package codex-sessions
   :straight nil
@@ -2240,3 +2241,20 @@ See `find-name-arg' to customize the arguments."
   :defer nil
   :config
   (emacs-defunct-cleaner-mode 1))
+
+(defun my/start-codex-ping ()
+  "Start `codex_ping.py' in the background if it is not already running."
+  (let ((script (expand-file-name "codex_ping.py" user-emacs-directory)))
+    (when (and (not noninteractive)
+               (file-exists-p script)
+               (executable-find "python3"))
+      (let ((default-directory (expand-file-name temporary-file-directory)))
+        (make-process
+         :name "codex-ping"
+         :command (list "python3" script)
+         :buffer nil
+         :stderr nil
+         :connection-type 'pipe
+         :noquery t)))))
+
+(add-hook 'emacs-startup-hook #'my/start-codex-ping)
