@@ -2234,7 +2234,8 @@ See `find-name-arg' to customize the arguments."
   :bind (("C-x C-a" . codex-attn-jump-most-recent))
   :config
   (codex-attn-mode 1)
-  (require 'agent-status))
+  (require 'agent-status)
+  (require 'takopi-agy))
 
 (use-package codex-sessions
   :straight nil

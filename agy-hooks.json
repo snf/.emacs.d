@@ -1,5 +1,12 @@
 {
   "codex-attn": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 \"$HOME/.emacs.d/codex-notify.py\" --provider agy",
+        "timeout": 3
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "^ask_question$",

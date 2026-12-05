@@ -346,6 +346,21 @@ def _notify_agy(hook, configured_state_dir, event, identity):
         workspaces = event.get("workspacePaths")
         cwd = workspaces[0] if isinstance(workspaces, list) and workspaces else None
 
+    if hook == "SessionStart":
+        now = time.time()
+        os.makedirs(state_dir, exist_ok=True)
+        binding_path = os.path.join(state_dir, f"binding-{thread_id}.json")
+        _atomic_write_json(binding_path, {
+            "state_version": 3,
+            "type": "session-started",
+            "thread_id": thread_id,
+            "provider": "agy",
+            "cwd": cwd,
+            "last_event_ts": now,
+            "emacs_instance_id": identity[0],
+            "terminal_id": identity[1],
+        })
+        return
     if hook in ("PreToolUse", "PostToolUse"):
         tool = event.get("toolCall")
         if not isinstance(tool, dict) or tool.get("name") != "ask_question":
@@ -568,12 +583,12 @@ def main():
         os.environ.get("CODEX_ATTN_TERMINAL_ID"),
     )
     hook = event.get("hookEventName")
-    if provider == "agy" and hook in ("PreToolUse", "PostToolUse", "Stop"):
+    if provider == "agy" and hook in ("SessionStart", "PreToolUse", "PostToolUse", "Stop"):
         try:
             _notify_agy(hook, configured_state_dir, event, identity)
         except OSError as error:
             print(f"codex-attn: {error}", file=sys.stderr)
-        print("{}" if hook == "PostToolUse" else '{"decision":"allow"}')
+        print("{}" if hook in ("PostToolUse", "SessionStart") else '{"decision":"allow"}')
         return 0
 
     if not provider_explicit:

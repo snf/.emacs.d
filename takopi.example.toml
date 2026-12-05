@@ -8,6 +8,12 @@ mode = "app_server"
 app_server_url = "ws://127.0.0.1:4500"
 app_server_approval_policy = "prompt"
 
+[agy]
+agy_cmd = "agy"
+relay_emacs = true
+approval_policy = "accept"
+close_idle_sessions = true
+
 [transports.telegram]
 bot_token = "<redacted>"
 chat_id = 123456789

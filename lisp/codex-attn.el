@@ -651,11 +651,18 @@ identifies the completed turn."
     (maphash
      (lambda (_file entry)
        (let ((session (plist-get entry :session)))
-         (when (and session (codex-attn--session-relevant-p session)
-                    (not (codex-attn--turn-acknowledged-p
-                          (plist-get session :file)
-                          (codex-attn--session-event-id session))))
-           (push session sessions))))
+         (cond
+          ((and session (equal (plist-get session :type) "session-started"))
+           (when (codex-attn--session-owned-p session)
+             (codex-attn--buffer-for-session session)
+             (let ((file (plist-get session :file)))
+               (when (and file (file-exists-p file))
+                 (condition-case nil (delete-file file) (file-error nil))))))
+          ((and session (codex-attn--session-relevant-p session)
+                (not (codex-attn--turn-acknowledged-p
+                      (plist-get session :file)
+                      (codex-attn--session-event-id session))))
+           (push session sessions)))))
      codex-attn--state-cache)
     sessions))
 
