@@ -2252,6 +2252,13 @@ See `find-name-arg' to customize the arguments."
   :commands (codex-history-insert-prompt)
   :bind (("C-x C-p" . codex-history-insert-prompt)))
 
+(use-package phrase-library
+  :straight nil
+  :ensure nil
+  :load-path "lisp"
+  :commands (my/insert-phrase my/save-phrase my/delete-phrase)
+  :bind (("C-c i" . my/insert-phrase)))
+
 (use-package codex-voice
   :straight nil
   :ensure nil
