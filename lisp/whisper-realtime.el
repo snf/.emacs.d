@@ -13,6 +13,8 @@
 
 (declare-function my/whisper--watch-recording-start "whisper-target" (&rest args))
 (defvar my/whisper--target-buffer)
+(defvar my/whisper--output-source)
+(defvar my/whisper--output-recording-seconds)
 
 (defvar my/whisper--realtime nil
   "Dynamically bound while a dedicated real-time command starts recording.")
@@ -38,6 +40,10 @@ Full blocks and stopped capture bypass this delay."
   "Release PROCESS's microphone state without losing its pending result."
   (unless (process-get process 'whisper-realtime-released)
     (process-put process 'whisper-realtime-released t)
+    (when-let* ((started (process-get process 'whisper-realtime-recording-started-at)))
+      (unless (process-get process 'whisper-realtime-recording-seconds)
+        (process-put process 'whisper-realtime-recording-seconds
+                     (max 0.0 (- (float-time) started)))))
     (when (eq whisper--recording-process process)
       (setq whisper--recording-process nil)
       (whisper--setup-mode-line :hide 'recording)
@@ -55,6 +61,7 @@ Full blocks and stopped capture bypass this delay."
   (pcase (plist-get event :event)
     ("ready"
      (process-put process 'whisper-input-pid (plist-get event :recording_pid))
+     (process-put process 'whisper-realtime-recording-started-at (float-time))
      (when (eq whisper--recording-process process)
        (whisper--setup-mode-line :show 'recording)
        (my/whisper--watch-recording-start)))
@@ -110,6 +117,9 @@ Full blocks and stopped capture bypass this delay."
       (let ((whisper--stdout-buffer-name (buffer-name output))
             (whisper--marker (process-get process 'whisper-realtime-marker))
             (my/whisper--target-buffer target)
+            (my/whisper--output-source "whisper-realtime")
+            (my/whisper--output-recording-seconds
+             (process-get process 'whisper-realtime-recording-seconds))
             (whisper-insert-text-at-point (process-get process 'whisper-realtime-insert)))
         (whisper--handle-transcription-output #'whisper--pre-process-text-output))
       (delete-file audio)

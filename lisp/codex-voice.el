@@ -13,9 +13,11 @@
 (require 'codex-app-server)
 (require 'codex-attn)
 (require 'whisper-input)
+(require 'voice-metrics nil t)
 
 (declare-function ghostel-paste-string "ghostel" (string))
 (declare-function ghostel-send-key "ghostel" (key-name &optional mods))
+(declare-function voice-metrics-record "voice-metrics" (&rest args))
 (declare-function whisper-recording-p "whisper" ())
 (declare-function whisper-transcribing-p "whisper" ())
 (declare-function whisper-run "whisper" (&optional arg))
@@ -125,6 +127,8 @@ that do not yet have a completed-turn record in their context directory."
 (defvar codex-voice--capture nil)
 (defvar codex-voice--transcription-processes nil)
 (defvar codex-voice--formatter-processes nil)
+(defvar codex-voice--current-recording-seconds nil
+  "Dynamically bound recording duration passed into `codex-voice--start-formatter'.")
 
 (defun codex-voice--provider (&optional buffer)
   "Return the notifier provider symbol for BUFFER or the current buffer."
@@ -385,6 +389,9 @@ Return a plist with `:ok', `:text', `:error', and `:conversation-id'."
            (target (process-get process 'codex-voice-target))
            (submit (process-get process 'codex-voice-submit))
            (provider (or (process-get process 'codex-voice-provider) 'codex))
+           (dictation (process-get process 'codex-voice-dictation))
+           (recording-seconds (process-get process 'codex-voice-recording-seconds))
+           (thread-id (process-get process 'codex-voice-thread-id))
            (label (codex-voice--provider-label provider))
            (raw-output (when (buffer-live-p output-buffer)
                          (with-current-buffer output-buffer
@@ -411,12 +418,38 @@ Return a plist with `:ok', `:text', `:error', and `:conversation-id'."
               (condition-case err
                   (progn
                     (codex-voice--deliver target output submit provider)
+                    (when (fboundp 'voice-metrics-record)
+                      (ignore-errors
+                        (voice-metrics-record
+                         :source "codex-voice"
+                         :provider provider
+                         :target target
+                         :thread-id thread-id
+                         :text output
+                         :spoken-text dictation
+                         :recording-seconds recording-seconds
+                         :delivered t
+                         :submitted (and submit t)
+                         :translated t)))
                     (message (if submit
                                  "%s voice follow-up submitted"
                                "%s voice follow-up ready for review")
                              label))
                 (error
                  (kill-new output)
+                 (when (fboundp 'voice-metrics-record)
+                   (ignore-errors
+                     (voice-metrics-record
+                      :source "codex-voice"
+                      :provider provider
+                      :target target
+                      :thread-id thread-id
+                      :text output
+                      :spoken-text dictation
+                      :recording-seconds recording-seconds
+                      :delivered nil
+                      :submitted nil
+                      :translated t)))
                  (message "%s voice delivery failed; copied text: %s"
                           label (error-message-string err))))
             (when (buffer-live-p error-buffer)
@@ -469,6 +502,12 @@ Return a plist with `:ok', `:text', `:error', and `:conversation-id'."
     (process-put process 'codex-voice-target target)
     (process-put process 'codex-voice-submit submit)
     (process-put process 'codex-voice-provider provider)
+    (process-put process 'codex-voice-dictation dictation)
+    (process-put process 'codex-voice-recording-seconds
+                 codex-voice--current-recording-seconds)
+    (process-put process 'codex-voice-thread-id
+                 (or (codex-voice--thread-id target)
+                     (plist-get context :thread_id)))
     (process-send-string process
                          (codex-voice--formatter-prompt
                           context dictation provider))
@@ -536,7 +575,13 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
 
 (defun codex-voice--stream-released (process)
   "Release PROCESS's microphone while its last transcription block finishes."
-  (codex-voice--clear-capture (process-get process 'codex-voice-capture))
+  (let ((capture (process-get process 'codex-voice-capture)))
+    (when capture
+      (setf (plist-get capture :recording-seconds)
+            (or (process-get process 'whisper-realtime-recording-seconds)
+                (when-let* ((started (plist-get capture :started-at)))
+                  (max 0.0 (- (float-time) started))))))
+    (codex-voice--clear-capture capture))
   (cl-pushnew process codex-voice--transcription-processes))
 
 (defun codex-voice--adopt-recording (capture)
@@ -554,6 +599,7 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
                        (process-get process 'whisper-realtime-logs))
           (process-put process 'codex-voice-audio-file
                        (process-get process 'whisper-realtime-audio)))
+      (setf (plist-get capture :recording-started-at) (float-time))
       (set-process-sentinel process #'codex-voice--recording-finished))
     process))
 
@@ -577,6 +623,9 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
                                      (and (equal (plist-get context :provider) "agy")
                                           'agy)
                                      'codex)
+                       :started-at (float-time)
+                       :recording-started-at nil
+                       :recording-seconds nil
                        :timer nil
                        :process nil)))
     (when codex-voice-capture-timeout
@@ -604,6 +653,10 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
     (let* ((capture (process-get process 'codex-voice-capture))
            (label (codex-voice--provider-label (plist-get capture :provider))))
       (when (eq capture codex-voice--capture)
+        (when-let* ((started (or (plist-get capture :recording-started-at)
+                                 (plist-get capture :started-at))))
+          (setf (plist-get capture :recording-seconds)
+                (max 0.0 (- (float-time) started))))
         (codex-voice--clear-capture capture)
         (if (and (codex-voice--recording-complete-p process)
                  whisper--temp-file
@@ -644,11 +697,13 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
           (cond
            (success
             (condition-case err
-                (codex-voice--start-formatter
-                 (plist-get capture :target)
-                 (plist-get capture :context)
-                 dictation
-                 (plist-get capture :submit))
+                (let ((codex-voice--current-recording-seconds
+                       (plist-get capture :recording-seconds)))
+                  (codex-voice--start-formatter
+                   (plist-get capture :target)
+                   (plist-get capture :context)
+                   dictation
+                   (plist-get capture :submit)))
               (error
                (kill-new dictation)
                (message "Could not start %s voice formatter; copied transcript: %s"

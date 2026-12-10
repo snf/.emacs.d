@@ -12,14 +12,28 @@
 (require 'cl-lib)
 (require 'whisper-input)
 (require 'whisper-realtime)
+(require 'voice-metrics nil t)
 
 (declare-function codex-voice-cancel-dictation "codex-voice" ())
+(declare-function voice-metrics-record "voice-metrics" (&rest args))
 
 (defvar my/whisper--target-buffer nil
   "Buffer selected when the current Whisper recording began.")
 
 (defvar my/whisper--write-failure-tag nil
   "Dynamically bound tag used to leave a failed Whisper insertion.")
+
+(defvar my/whisper--recording-started-at nil
+  "Wall-clock timestamp when the current local Whisper recording began.")
+
+(defvar my/whisper--last-recording-seconds nil
+  "Duration in seconds of the most recently finished local Whisper recording.")
+
+(defvar my/whisper--output-source nil
+  "Dynamically bound voice-metrics source for the active transcription output.")
+
+(defvar my/whisper--output-recording-seconds nil
+  "Dynamically bound recording duration for the active transcription output.")
 
 (defcustom my/whisper-better-model-directory nil
   "Directory containing the Large v3 Q5_0 model file.
@@ -149,12 +163,18 @@ When nil, use ggml-silero-v6.2.0.bin in the Whisper installation's models direct
   (when (and (whisper-recording-p)
              (or (not (my/whisper-realtime--p whisper--recording-process))
                  (process-get whisper--recording-process 'whisper-input-pid)))
+    (setq my/whisper--recording-started-at (float-time)
+          my/whisper--last-recording-seconds nil)
     (my/whisper--start-long-recording-timer)
     (my/whisper--start-input-monitor)))
 
 (defun my/whisper--watch-recording-mode-line (command phase)
   "Clear long-recording status when Whisper hides its recording indicator."
   (when (and (eq command :hide) (eq phase 'recording))
+    (when my/whisper--recording-started-at
+      (setq my/whisper--last-recording-seconds
+            (max 0.0 (- (float-time) my/whisper--recording-started-at))
+            my/whisper--recording-started-at nil))
     (my/whisper--clear-long-recording-status)))
 
 (defun my/whisper--target-writable-p ()
@@ -187,34 +207,67 @@ When nil, use ggml-silero-v6.2.0.bin in the Whisper installation's models direct
         (error (throw my/whisper--write-failure-tag error-data)))
     (funcall original text)))
 
+(defun my/whisper--record-metrics (target delivered)
+  "Record a completed direct Whisper microphone dictation silently."
+  (when (and (fboundp 'voice-metrics-record)
+             (not (bound-and-true-p whisper--ffmpeg-input-file)))
+    (ignore-errors
+      (when-let* ((stdout (get-buffer whisper--stdout-buffer-name))
+                  (text (with-current-buffer stdout (buffer-string))))
+        (let ((translated
+               (if (buffer-live-p target)
+                   (buffer-local-value 'whisper-translate target)
+                 (bound-and-true-p whisper-translate)))
+              (duration (or my/whisper--output-recording-seconds
+                            my/whisper--last-recording-seconds)))
+          (voice-metrics-record
+           :source (or my/whisper--output-source "whisper")
+           :target target
+           :text text
+           :spoken-text text
+           :recording-seconds duration
+           :delivered delivered
+           :submitted nil
+           :translated translated))))))
+
 (defun my/whisper--handle-output-in-target (original pre-processor)
   "Insert Whisper output in the saved target, with a new-buffer fallback."
   (if (not my/whisper--target-buffer)
-      (funcall original pre-processor)
-    (if (not (my/whisper--target-writable-p))
-        ;; Avoid Whisper's insertion branch altogether when the target is
-        ;; already known to be unavailable.  The original handler still runs
-        ;; its output-processing hooks before it creates the fallback buffer.
-        (let ((whisper-insert-text-at-point nil))
-          (funcall original pre-processor))
-      (let ((failure
-             (catch 'my/whisper-write-failure
-               (let ((my/whisper--write-failure-tag 'my/whisper-write-failure))
-                 ;; The sentinel may run with the buffer selected when the
-                 ;; recording was stopped.  Force Whisper's insertion branch
-                 ;; here so that buffer-local settings there cannot send this
-                 ;; recording to a transcription buffer.
-                 (let ((whisper-insert-text-at-point t))
+      (prog1 (funcall original pre-processor)
+        (let ((target (and (markerp whisper--marker)
+                           (marker-buffer whisper--marker))))
+          (my/whisper--record-metrics target (and whisper-insert-text-at-point t))))
+    (let ((target my/whisper--target-buffer))
+      (if (not (my/whisper--target-writable-p))
+          ;; Avoid Whisper's insertion branch altogether when the target is
+          ;; already known to be unavailable.  The original handler still runs
+          ;; its output-processing hooks before it creates the fallback buffer.
+          (prog1 (let ((whisper-insert-text-at-point nil))
                    (funcall original pre-processor))
-                 nil))))
-        (when failure
-          ;; At this point Whisper has already prepared its output and run its
-          ;; transcription hooks.  Do not run those hooks a second time.
-          (my/whisper--display-fallback-buffer))))))
+            (my/whisper--record-metrics target nil))
+        (let ((failure
+               (catch 'my/whisper-write-failure
+                 (let ((my/whisper--write-failure-tag 'my/whisper-write-failure))
+                   ;; The sentinel may run with the buffer selected when the
+                   ;; recording was stopped.  Force Whisper's insertion branch
+                   ;; here so that buffer-local settings there cannot send this
+                   ;; recording to a transcription buffer.
+                   (let ((whisper-insert-text-at-point t))
+                     (funcall original pre-processor))
+                   nil))))
+          (if failure
+              (progn
+                ;; At this point Whisper has already prepared its output and run its
+                ;; transcription hooks.  Do not run those hooks a second time.
+                (my/whisper--display-fallback-buffer)
+                (my/whisper--record-metrics target nil))
+            (my/whisper--record-metrics target t)))))))
 
 (defun my/whisper--clear-target (&rest _)
   "Forget the target after Whisper finishes or is cancelled."
-  (setq my/whisper--target-buffer nil))
+  (setq my/whisper--target-buffer nil
+        my/whisper--recording-started-at nil
+        my/whisper--last-recording-seconds nil))
 
 (advice-add 'whisper--insert-text :around #'my/whisper--insert-text-with-fallback)
 (advice-add 'whisper--handle-transcription-output :around

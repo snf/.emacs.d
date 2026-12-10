@@ -2259,6 +2259,15 @@ See `find-name-arg' to customize the arguments."
   :commands (my/insert-phrase my/save-phrase my/delete-phrase)
   :bind (("C-c i" . my/insert-phrase)))
 
+(use-package voice-metrics
+  :straight nil
+  :ensure nil
+  :load-path "lisp"
+  :defer nil
+  :commands (voice-metrics-report)
+  :config
+  (voice-metrics-ensure-initialized))
+
 (use-package codex-voice
   :straight nil
   :ensure nil

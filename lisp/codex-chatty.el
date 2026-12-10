@@ -11,6 +11,9 @@
 (require 'subr-x)
 (require 'codex-voice)
 (require 'codex-app-server)
+(require 'voice-metrics nil t)
+
+(declare-function voice-metrics-record "voice-metrics" (&rest args))
 
 (defgroup codex-chatty nil "Conversational voice alongside Codex." :group 'tools)
 (defcustom codex-chatty-python-command nil
@@ -109,6 +112,18 @@
         ("user-message"
          (codex-chatty--put session :recording nil)
          (codex-chatty--put session :last-item nil)
+         (when (fboundp 'voice-metrics-record)
+           (ignore-errors
+             (voice-metrics-record
+              :source "codex-chatty"
+              :provider 'codex
+              :target (plist-get session :target)
+              :thread-id (plist-get session :thread)
+              :text (plist-get event :text)
+              :spoken-text (plist-get event :text)
+              :delivered t
+              :submitted t
+              :translated nil)))
          (codex-chatty--append session (concat "\nYou: " (plist-get event :text) "\n"))
          (codex-chatty--state session "Thinking"))
         ("assistant-delta"
