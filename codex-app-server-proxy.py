@@ -96,9 +96,9 @@ async def _run_proxy(endpoint: str, host: str) -> None:
             thread_id = params.get("threadId")
             turn_id = params.get("turnId")
             item_id = params.get("itemId")
+            # Asynchronous prompts still ask the user for an answer.
             if (
-                params.get("isBlocking") is True
-                and isinstance(thread_id, str)
+                isinstance(thread_id, str)
                 and thread_id == reported_thread
                 and isinstance(turn_id, str)
                 and isinstance(item_id, str)

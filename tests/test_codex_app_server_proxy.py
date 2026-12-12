@@ -16,13 +16,18 @@ spec.loader.exec_module(proxy)
 
 
 class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reports_only_blocking_questions_for_the_displayed_thread(self):
-        def question(thread_id, rpc_id, is_blocking=True):
+    async def test_reports_blocking_and_async_questions_for_the_displayed_thread(self):
+        def question(thread_id, rpc_id, item_id, is_blocking=True):
             return {
                 "id": rpc_id,
                 "method": "item/tool/requestUserInput",
-                "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "item-1",
-                           "isBlocking": is_blocking, "questions": []},
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": "turn-1",
+                    "itemId": item_id,
+                    "isBlocking": is_blocking,
+                    "questions": [],
+                },
             }
 
         def resolution(thread_id, rpc_id):
@@ -30,12 +35,17 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
                     "params": {"threadId": thread_id, "requestId": rpc_id}}
 
         # This server-to-client request and the TUI's turn/start use the same ID.
-        blocking = question("current-thread", 2)
-        opened = [question("elsewhere", 3), question("current-thread", 4, False), blocking, blocking]
-        closed = [resolution("elsewhere", 2), resolution("current-thread", 2), {
-            "method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}},
-        }]
-        answer = {"id": 2, "result": {"answers": {}}}
+        blocking = question("current-thread", 2, "item-1")
+        asynchronous = question("current-thread", 4, "item-2", is_blocking=False)
+        opened = [question("elsewhere", 3, "item-3"), asynchronous, blocking, blocking]
+        closed = [
+            resolution("elsewhere", 2),
+            resolution("current-thread", 2),
+            resolution("current-thread", 4),
+            {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}},
+        ]
+        answers = [{"id": request["id"], "result": {"answers": {}}}
+                   for request in (blocking, asynchronous)]
 
         async def upstream_handler(websocket):
             resume = json.loads(await websocket.recv())
@@ -44,7 +54,8 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
             for frame in opened:
                 await websocket.send(json.dumps(frame))
             await websocket.send(json.dumps({"id": turn["id"], "result": {"turn": {"id": "turn-1"}}}))
-            self.assertEqual(json.loads(await websocket.recv()), answer)
+            for answer in answers:
+                self.assertEqual(json.loads(await websocket.recv()), answer)
             for frame in closed:
                 await websocket.send(json.dumps(frame))
 
@@ -69,13 +80,20 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(json.loads(await client.recv()), frame)
                         await client.recv()  # turn/start response
                         self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "question-asked", "thread_id": "current-thread", "request_id": "turn-1:item-2",
+                        })
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
                             "type": "question-asked", "thread_id": "current-thread", "request_id": "turn-1:item-1",
                         })
-                        await client.send(json.dumps(answer))
+                        for answer in answers:
+                            await client.send(json.dumps(answer))
                         for frame in closed:
                             self.assertEqual(json.loads(await client.recv()), frame)
                         self.assertEqual(json.loads(await process.stdout.readline()), {
                             "type": "question-resolved", "thread_id": "current-thread", "request_id": "turn-1:item-1",
+                        })
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "question-resolved", "thread_id": "current-thread", "request_id": "turn-1:item-2",
                         })
                         self.assertEqual(json.loads(await process.stdout.readline()), {
                             "type": "attention", "thread_id": "current-thread", "turn_id": "turn-1",
