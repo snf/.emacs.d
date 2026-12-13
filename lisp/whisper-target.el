@@ -10,6 +10,7 @@
 
 (require 'whisper)
 (require 'cl-lib)
+(require 'subr-x)
 (require 'whisper-input)
 (require 'whisper-realtime)
 (require 'voice-metrics nil t)
@@ -34,6 +35,9 @@
 
 (defvar my/whisper--output-recording-seconds nil
   "Dynamically bound recording duration for the active transcription output.")
+
+(defvar my/whisper--batch-transcriber nil
+  "Command builder selected for the current local batch dictation.")
 
 (defcustom my/whisper-better-model-directory nil
   "Directory containing the Large v3 Q5_0 model file.
@@ -60,6 +64,67 @@ When nil, use ggml-silero-v6.2.0.bin in the Whisper installation's models direct
       (append command (list "--vad" "--vad-model" model)))))
 
 (advice-add 'whisper-command :filter-return #'my/whisper--add-silero)
+
+(defun my/whisper--batch-command (original audio-file)
+  "Build the selected batch command for AUDIO-FILE, or call ORIGINAL."
+  (funcall (or my/whisper--batch-transcriber original) audio-file))
+
+;; An alternate command handles its own speech filtering.
+(advice-add 'whisper-command :around #'my/whisper--batch-command '((depth . -50)))
+
+(defun my/whisper--finish-batch (original process event)
+  "Deliver an alternate batch result through the existing output handler."
+  (when (memq (process-status process) '(exit signal))
+    (let ((my/whisper--output-source "cohere"))
+      (cond
+       ((eq (process-status process) 'signal)
+        (funcall original process event))
+       ((not (zerop (process-exit-status process)))
+        (let ((logs (get-buffer-create "*Dictation Error*")))
+          (with-current-buffer logs
+            (let ((inhibit-read-only t))
+              (erase-buffer)
+              (when-let* ((stderr (get-buffer whisper--stderr-buffer-name)))
+                (insert-buffer-substring stderr))))
+          (whisper--cleanup-transcription)
+          (display-buffer logs)
+          (message "Cohere transcription failed")))
+       ((and (buffer-live-p (process-buffer process))
+             (with-current-buffer (process-buffer process)
+               (string-blank-p (buffer-string))))
+        (whisper--cleanup-transcription)
+        (message "No speech detected; check microphone mute/input"))
+       (t (funcall original process event))))))
+
+(defun my/whisper--start-batch-subprocess (original)
+  "Run ORIGINAL and handle completion for the selected batch transcriber."
+  (prog1 (funcall original)
+    (when my/whisper--batch-transcriber
+      (add-function :around (process-sentinel whisper--transcribing-process)
+                    #'my/whisper--finish-batch))))
+
+(advice-add 'whisper--transcribe-via-subprocess :around
+            #'my/whisper--start-batch-subprocess)
+
+(defun my/whisper--run-with-batch-transcriber (transcriber)
+  "Start the microphone recorder with alternate command builder TRANSCRIBER."
+  (let ((my/whisper--batch-transcriber transcriber)
+        (whisper-install-whispercpp nil)
+        (whisper-server-mode nil)
+        (previous-process whisper--recording-process))
+    (whisper-run)
+    ;; The recorder's sentinel starts transcription after this binding ends.
+    (when (and (processp whisper--recording-process)
+               (not (eq previous-process whisper--recording-process)))
+      (add-function :around (process-sentinel whisper--recording-process)
+        (lambda (original process event)
+          (let ((my/whisper--batch-transcriber transcriber)
+                (whisper-server-mode nil))
+            (condition-case err
+                (funcall original process event)
+              (error
+               (whisper--cleanup-transcription)
+               (message "%s" (error-message-string err))))))))))
 
 (defcustom my/whisper-long-recording-delay 300
   "Seconds to wait before showing the long-recording indicator."
@@ -237,31 +302,30 @@ When nil, use ggml-silero-v6.2.0.bin in the Whisper installation's models direct
         (let ((target (and (markerp whisper--marker)
                            (marker-buffer whisper--marker))))
           (my/whisper--record-metrics target (and whisper-insert-text-at-point t))))
-    (let ((target my/whisper--target-buffer))
-      (if (not (my/whisper--target-writable-p))
-          ;; Avoid Whisper's insertion branch altogether when the target is
-          ;; already known to be unavailable.  The original handler still runs
-          ;; its output-processing hooks before it creates the fallback buffer.
-          (prog1 (let ((whisper-insert-text-at-point nil))
-                   (funcall original pre-processor))
-            (my/whisper--record-metrics target nil))
-        (let ((failure
-               (catch 'my/whisper-write-failure
-                 (let ((my/whisper--write-failure-tag 'my/whisper-write-failure))
-                   ;; The sentinel may run with the buffer selected when the
-                   ;; recording was stopped.  Force Whisper's insertion branch
-                   ;; here so that buffer-local settings there cannot send this
-                   ;; recording to a transcription buffer.
-                   (let ((whisper-insert-text-at-point t))
+    ;; Whisper chooses its insertion branch in the output buffer.  Bind its
+    ;; setting there even if the stopping buffer has a different local value.
+    (with-current-buffer whisper--stdout-buffer-name
+      (let ((target my/whisper--target-buffer))
+        (if (not (my/whisper--target-writable-p))
+            ;; Avoid Whisper's insertion branch altogether when the target is
+            ;; already known to be unavailable.  The original handler still runs
+            ;; its output-processing hooks before it creates the fallback buffer.
+            (prog1 (let ((whisper-insert-text-at-point nil))
                      (funcall original pre-processor))
-                   nil))))
-          (if failure
-              (progn
-                ;; At this point Whisper has already prepared its output and run its
-                ;; transcription hooks.  Do not run those hooks a second time.
-                (my/whisper--display-fallback-buffer)
-                (my/whisper--record-metrics target nil))
-            (my/whisper--record-metrics target t)))))))
+              (my/whisper--record-metrics target nil))
+          (let ((failure
+                 (catch 'my/whisper-write-failure
+                   (let ((my/whisper--write-failure-tag 'my/whisper-write-failure))
+                     (let ((whisper-insert-text-at-point t))
+                       (funcall original pre-processor))
+                     nil))))
+            (if failure
+                (progn
+                  ;; At this point Whisper has already prepared its output and run its
+                  ;; transcription hooks.  Do not run those hooks a second time.
+                  (my/whisper--display-fallback-buffer)
+                  (my/whisper--record-metrics target nil))
+              (my/whisper--record-metrics target t))))))))
 
 (defun my/whisper--clear-target (&rest _)
   "Forget the target after Whisper finishes or is cancelled."
@@ -308,10 +372,11 @@ that no partial follow-up is sent to Codex."
    (t
     (user-error "No Whisper recording is active"))))
 
-(defun my/whisper--start-or-stop (translate &optional realtime)
+(defun my/whisper--start-or-stop (translate &optional realtime transcriber)
   "Start a Whisper recording in the current buffer, or stop the active one.
 When TRANSLATE is non-nil, translate its output to English.
-When REALTIME is non-nil, decode in the background while recording."
+When REALTIME is non-nil, decode in the background while recording.
+TRANSCRIBER optionally builds an alternate command for batch dictation."
   (let ((my/whisper--realtime realtime)
         (starting (not (or (whisper-recording-p) (whisper-transcribing-p)))))
     (if (not starting)
@@ -324,7 +389,9 @@ When REALTIME is non-nil, decode in the background while recording."
                   (my/whisper--target-writable-p))
       (setq-local whisper-translate translate)
       (condition-case error-data
-          (whisper-run)
+          (if transcriber
+              (my/whisper--run-with-batch-transcriber transcriber)
+            (whisper-run))
         (error
          (my/whisper--clear-target)
          (signal (car error-data) (cdr error-data)))))))

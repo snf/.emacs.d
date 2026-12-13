@@ -1873,32 +1873,55 @@ When RESET is non-nil, recreate and re-seed the FIFO."
   :ensure nil
   :load-path "lisp")
 
+;; (use-package whisper
+;;   :straight (:host github :repo "natrys/whisper.el" :files ("*.el"))
+;;   :commands (my/whisper-transcribe-realtime)
+;;   :bind (("C-c w" . my/whisper-transcribe)
+;;          ("C-c M-w" . my/whisper-translate))
+;;   :config
+;;   (setopt whisper-install-directory "/tmp/")
+;;   ;; Follow the microphone selected by the host's PulseAudio/PipeWire
+;;   ;; server.  Each Whisper recording resolves `default' again.
+;;   (setq whisper--ffmpeg-input-format "pulse"
+;;         whisper--ffmpeg-input-device "default"
+;;         ;; whisper-install-directory "~/.emacs.d/whisper/"
+;;         ;; whisper-model "base"
+;;         ;; whisper-model "medium"
+;;         whisper-model "small"
+;;         ;; whisper-language "en"
+;;         whisper-language "es"
+;;         whisper-recording-timeout nil
+;;         whisper-insert-text-at-point t
+;;         ;; whisper-translate t
+;;         ;; whisper-translate nil
+;;         whisper-use-threads (/ (num-processors) 4))
+;;
+;;   (require 'whisper-target)
+;;
+;; )
+
+;; whisper.el supplies microphone recording, terminal insertion, and translation.
 (use-package whisper
   :straight (:host github :repo "natrys/whisper.el" :files ("*.el"))
-  :commands (my/whisper-transcribe-realtime)
-  :bind (("C-c w" . my/whisper-transcribe)
-         ("C-c M-w" . my/whisper-translate))
+  :commands (whisper-run my/whisper-transcribe-realtime)
+  :bind (("C-c M-w" . my/whisper-translate))
   :config
   (setopt whisper-install-directory "/tmp/")
-  ;; Follow the microphone selected by the host's PulseAudio/PipeWire
-  ;; server.  Each Whisper recording resolves `default' again.
   (setq whisper--ffmpeg-input-format "pulse"
         whisper--ffmpeg-input-device "default"
-        ;; whisper-install-directory "~/.emacs.d/whisper/"
-        ;; whisper-model "base"
-        ;; whisper-model "medium"
         whisper-model "small"
-        ;; whisper-language "en"
         whisper-language "es"
         whisper-recording-timeout nil
         whisper-insert-text-at-point t
-        ;; whisper-translate t
-        ;; whisper-translate nil
         whisper-use-threads (/ (num-processors) 4))
+  (require 'whisper-target))
 
-  (require 'whisper-target)
-
-)
+(use-package cohere-dictation
+  :straight nil
+  :ensure nil
+  :load-path "lisp"
+  :bind (("C-c w" . my/cohere-transcribe)
+         ("C-c C-w" . my/cohere-dictate-followup)))
 
 ;; (use-package copilot
 ;;   ;; :after company-mode
@@ -2272,14 +2295,16 @@ See `find-name-arg' to customize the arguments."
   :straight nil
   :ensure nil
   :load-path "lisp"
-  :defer nil
-  :bind (("C-c C-w" . codex-voice-dictate-followup)))
+  ;; :bind (("C-c C-w" . codex-voice-dictate-followup))
+  :defer nil)
 
 (use-package codex-chatty
   :straight nil
   :ensure nil
   :load-path "lisp"
   :commands (codex-chatty codex-chatty-close)
+  ;; TODO Switch Chatty from Whisper to Cohere Nano with Silero and preserve
+  ;; incremental transcription. Add Antigravity conversation targets.
   :bind (("C-c C-v" . codex-chatty)))
 
 (use-package emacs-defunct-cleaner

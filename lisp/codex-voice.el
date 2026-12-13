@@ -23,6 +23,7 @@
 (declare-function whisper-run "whisper" (&optional arg))
 (declare-function whisper-command "whisper" (input-file))
 (declare-function whisper--setup-mode-line "whisper" (command phase))
+(declare-function my/whisper--run-with-batch-transcriber "whisper-target" (transcriber))
 (declare-function my/whisper-realtime--p "whisper-realtime" (process))
 (declare-function my/whisper-realtime--stop "whisper-realtime" (process))
 (declare-function my/whisper-realtime--cancel "whisper-realtime" (process))
@@ -604,16 +605,18 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
     process))
 
 (defun codex-voice--run-whisper-for-capture (capture)
-  "Start Whisper recording for CAPTURE and release state on failure."
+  "Start recording for CAPTURE and release state on failure."
   (condition-case err
       (progn
-        (whisper-run)
+        (if-let* ((transcriber (plist-get capture :transcriber)))
+            (my/whisper--run-with-batch-transcriber transcriber)
+          (whisper-run))
         (codex-voice--adopt-recording capture))
     (error
      (codex-voice--cancel-capture capture)
      (signal (car err) (cdr err)))))
 
-(defun codex-voice--install-capture (target context submit &optional provider)
+(defun codex-voice--install-capture (target context submit &optional provider transcriber)
   "Install an exclusive microphone capture for TARGET."
   (let ((capture (list :target target
                        :context context
@@ -623,6 +626,7 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
                                      (and (equal (plist-get context :provider) "agy")
                                           'agy)
                                      'codex)
+                       :transcriber transcriber
                        :started-at (float-time)
                        :recording-started-at nil
                        :recording-seconds nil
@@ -736,7 +740,8 @@ When EXPECTED is non-nil, only release it if it is still the active capture."
          (command
           (with-current-buffer target
             (let ((whisper-translate nil))
-              (whisper-command audio-file))))
+              (funcall (or (plist-get capture :transcriber) #'whisper-command)
+                       audio-file))))
          (output-buffer (generate-new-buffer " *codex-voice-transcription*"))
          (error-buffer
           (generate-new-buffer
@@ -799,8 +804,8 @@ format and submit it as usual.  REVIEW reverses automatic submission."
   (interactive "P")
   (codex-voice--dictate-followup review t))
 
-(defun codex-voice--dictate-followup (review realtime)
-  "Start or stop dictation with REVIEW and REALTIME selected by its command."
+(defun codex-voice--dictate-followup (review realtime &optional transcriber)
+  "Start or stop dictation with REVIEW, REALTIME, and optional TRANSCRIBER."
   (require 'whisper-target)
   (let ((my/whisper--realtime realtime))
     (cond
@@ -827,7 +832,7 @@ format and submit it as usual.  REVIEW reverses automatic submission."
               (local-variable-p 'whisper-translate target))
              (old-translate whisper-translate)
              (capture (codex-voice--install-capture
-                       target context submit provider)))
+                       target context submit provider transcriber)))
         (unwind-protect
             (progn
               ;; Satisfy whisper.el's read-only-buffer check for terminals.  Both
