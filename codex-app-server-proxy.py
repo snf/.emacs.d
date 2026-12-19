@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Iterator
 import contextlib
+from datetime import datetime, timezone
 import json
+import os
+import sys
 from typing import Any
 
 from websockets.asyncio.client import connect
@@ -73,8 +77,43 @@ def _thread_id_from_notification(message: dict[str, Any]) -> str | None:
     return thread_id if isinstance(thread_id, str) else None
 
 
-async def _run_proxy(endpoint: str, host: str) -> None:
+def _async_question_answers(item: dict[str, Any]) -> Iterator[tuple[str, int]]:
+    opening = "<send_user_message_question_reply>"
+    closing = "</send_user_message_question_reply>"
+    for content in item.get("content") or []:
+        if not isinstance(content, dict) or not isinstance(content.get("text"), str):
+            continue
+        text = content["text"].strip()
+        if not (text.startswith(opening) and text.endswith(closing)):
+            continue
+        try:
+            answers = json.loads(text[len(opening):-len(closing)])
+        except ValueError:
+            continue
+        if not isinstance(answers, list):
+            continue
+        for answer in answers:
+            if not isinstance(answer, dict):
+                continue
+            with contextlib.suppress(ValueError, TypeError):
+                # The TUI encodes the tool name, item ID, and question index.
+                tool, item_id, index = json.loads(answer.get("questionItemId"))
+                if tool == "request_user_input_async" and isinstance(item_id, str) and type(index) is int:
+                    yield item_id, index
+
+
+async def _run_proxy(endpoint: str, host: str, trace_questions: bool = False) -> None:
     reported_thread: str | None = None
+    async_questions: dict[tuple[str, str], tuple[str, set[int]]] = {}
+
+    def trace(method: str, outcome: str, **metadata: Any) -> None:
+        if trace_questions:
+            print(json.dumps({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "method": method,
+                "outcome": outcome,
+                **metadata,
+            }), file=sys.stderr, flush=True)
 
     async def handler(client: ServerConnection) -> None:
         nonlocal reported_thread
@@ -87,33 +126,67 @@ async def _run_proxy(endpoint: str, host: str) -> None:
             if thread_id and thread_id != reported_thread:
                 reported_thread = thread_id
                 _emit("thread", thread_id=thread_id)
+                trace("thread", "bound")
 
-        def report_question(message: dict[str, Any]) -> None:
+        def report_question(message: dict[str, Any]) -> str:
             params = message.get("params")
             rpc_id = message.get("id")
             if not isinstance(params, dict) or not isinstance(rpc_id, (str, int)):
-                return
+                return "invalid-request"
             thread_id = params.get("threadId")
             turn_id = params.get("turnId")
             item_id = params.get("itemId")
             # Asynchronous prompts still ask the user for an answer.
-            if (
-                isinstance(thread_id, str)
-                and thread_id == reported_thread
-                and isinstance(turn_id, str)
-                and isinstance(item_id, str)
-            ):
-                request_id = f"{turn_id}:{item_id}"
-                key = (thread_id, rpc_id)
-                if pending_questions.get(key) != request_id:
-                    pending_questions[key] = request_id
-                    _emit("question-asked", thread_id=thread_id, request_id=request_id)
+            if not all(isinstance(value, str) for value in (thread_id, turn_id, item_id)):
+                return "invalid-ids"
+            if reported_thread is None:
+                return "thread-unbound"
+            if thread_id != reported_thread:
+                return "different-thread"
+            request_id = f"{turn_id}:{item_id}"
+            key = (thread_id, rpc_id)
+            if pending_questions.get(key) == request_id:
+                return "duplicate"
+            pending_questions[key] = request_id
+            _emit("question-asked", thread_id=thread_id, request_id=request_id)
+            return "forwarded"
 
-        def resolve_question(thread_id: Any, rpc_id: Any) -> None:
+        def resolve_question(thread_id: Any, rpc_id: Any) -> bool:
             if isinstance(thread_id, str) and isinstance(rpc_id, (str, int)):
                 request_id = pending_questions.pop((thread_id, rpc_id), None)
                 if request_id is not None:
                     _emit("question-resolved", thread_id=thread_id, request_id=request_id)
+                    return True
+            return False
+
+        def handle_completed_item(message: dict[str, Any]) -> None:
+            params = message.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("item"), dict):
+                return
+            thread_id, turn_id, item = params.get("threadId"), params.get("turnId"), params["item"]
+            if not isinstance(thread_id, str) or thread_id != reported_thread:
+                return
+            if item.get("type") == "userMessage":
+                for item_id, index in _async_question_answers(item):
+                    key = (thread_id, item_id)
+                    if key in async_questions:
+                        request_id, unanswered = async_questions[key]
+                        unanswered.discard(index)
+                        if not unanswered:
+                            del async_questions[key]
+                            _emit("question-resolved", thread_id=thread_id, request_id=request_id)
+                            trace("item/completed", "question-resolved")
+            elif item.get("type") == "agentMessage" and item.get("delivery") == "async":
+                questions, item_id = item.get("questions"), item.get("id")
+                if not (isinstance(questions, list) and questions
+                        and isinstance(item_id, str) and isinstance(turn_id, str)):
+                    return
+                key = (thread_id, item_id)
+                if key not in async_questions:
+                    request_id = f"{turn_id}:{item_id}"
+                    async_questions[key] = (request_id, set(range(len(questions))))
+                    _emit("question-asked", thread_id=thread_id, request_id=request_id)
+                    trace("item/completed", "question-asked")
 
         try:
             async with connect(endpoint, compression=None, max_size=None) as upstream:
@@ -168,12 +241,27 @@ async def _run_proxy(endpoint: str, host: str) -> None:
                                     thread_id = request_thread_id or reported_thread
                                     if turn_id and thread_id:
                                         turn_threads[turn_id] = thread_id
+                                        trace(request_method, "received")
                             if method == "item/tool/requestUserInput":
-                                report_question(message)
+                                outcome = report_question(message)
+                                if trace_questions:
+                                    params = message.get("params")
+                                    fields = params if isinstance(params, dict) else {}
+                                    field_types = {
+                                        name: type(fields[name]).__name__
+                                        for name in ("threadId", "turnId", "itemId", "isBlocking", "questions")
+                                        if name in fields
+                                    }
+                                    trace(method, outcome, id_type=type(response_id).__name__,
+                                          field_types=field_types, is_blocking=fields.get("isBlocking") is True)
                             elif method == "serverRequest/resolved":
                                 params = message.get("params")
-                                if isinstance(params, dict):
-                                    resolve_question(params.get("threadId"), params.get("requestId"))
+                                forwarded = isinstance(params, dict) and resolve_question(
+                                    params.get("threadId"), params.get("requestId")
+                                )
+                                trace(method, "forwarded" if forwarded else "untracked")
+                            elif method == "item/completed":
+                                handle_completed_item(message)
                             elif method == "turn/completed":
                                 turn_id = _turn_id_from_notification(message)
                                 thread_id = (
@@ -191,6 +279,14 @@ async def _run_proxy(endpoint: str, host: str) -> None:
                                         thread_id=thread_id,
                                         turn_id=turn_id,
                                     )
+                                    trace(method, "forwarded")
+                            elif trace_questions and isinstance(method, str) and (
+                                "id" in message or any(
+                                    word in method.lower()
+                                    for word in ("userinput", "user_input", "question", "elicitation")
+                                )
+                            ):
+                                trace(method, "received")
                         await client.send(raw)
 
                 tasks = {
@@ -215,6 +311,7 @@ async def _run_proxy(endpoint: str, host: str) -> None:
         socket = server.sockets[0]
         port = socket.getsockname()[1]
         _emit("ready", endpoint=f"ws://{host}:{port}", filters_ephemeral=True)
+        trace("proxy", "listening", port=port)
         await asyncio.Future()
 
 
@@ -254,7 +351,8 @@ def main() -> int:
                 _thread_is_durable(args.endpoint, args.check_thread), 10
             ))
             return 0 if durable else 1
-        asyncio.run(_run_proxy(args.endpoint, args.host))
+        trace_questions = os.environ.get("CODEX_ATTN_TRACE_QUESTIONS") == "1"
+        asyncio.run(_run_proxy(args.endpoint, args.host, trace_questions))
     except KeyboardInterrupt:
         return 130
     return 0

@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -37,12 +38,35 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
         # This server-to-client request and the TUI's turn/start use the same ID.
         blocking = question("current-thread", 2, "item-1")
         asynchronous = question("current-thread", 4, "item-2", is_blocking=False)
-        opened = [question("elsewhere", 3, "item-3"), asynchronous, blocking, blocking]
+        asynchronous["params"]["questions"] = [{"question": "Do not log this question"}]
+
+        def completed_item(thread_id, turn_id, item):
+            return {"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}}
+
+        prompt = {"type": "agentMessage", "id": "call-1", "delivery": "async",
+                  "questions": [{"title": "Do not log this question", "options": ["Blue", "Green"]}]}
+        prompt_event = completed_item("current-thread", "turn-1", prompt)
+        prompt_started = {**prompt_event, "method": "item/started"}
+        reply = [{"questionItemId": json.dumps(["request_user_input_async", "call-1", 0]),
+                  "question": "Do not log this question", "answer": "Do not log this answer"}]
+        reply_event = completed_item("current-thread", "turn-2", {
+            "type": "userMessage",
+            "content": [{"type": "text", "text": (
+                f"<send_user_message_question_reply>\n{json.dumps(reply)}\n</send_user_message_question_reply>"
+            )}],
+        })
+        opened = [
+            question("elsewhere", 3, "item-3"), asynchronous, blocking, blocking,
+            completed_item("elsewhere", "turn-1", prompt),
+            completed_item("current-thread", "turn-1", {**prompt, "questions": None}),
+            prompt_started, prompt_event, prompt_event,
+        ]
         closed = [
             resolution("elsewhere", 2),
             resolution("current-thread", 2),
             resolution("current-thread", 4),
             {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}},
+            reply_event,
         ]
         answers = [{"id": request["id"], "result": {"answers": {}}}
                    for request in (blocking, asynchronous)]
@@ -64,6 +88,8 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
             process = await asyncio.create_subprocess_exec(
                 sys.executable, str(SCRIPT), "--endpoint", f"ws://127.0.0.1:{port}",
                 stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "CODEX_ATTN_TRACE_QUESTIONS": "1"},
             )
             try:
                 async with asyncio.timeout(5):
@@ -85,6 +111,9 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(json.loads(await process.stdout.readline()), {
                             "type": "question-asked", "thread_id": "current-thread", "request_id": "turn-1:item-1",
                         })
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "question-asked", "thread_id": "current-thread", "request_id": "turn-1:call-1",
+                        })
                         for answer in answers:
                             await client.send(json.dumps(answer))
                         for frame in closed:
@@ -98,6 +127,18 @@ class CodexAppServerProxyTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(json.loads(await process.stdout.readline()), {
                             "type": "attention", "thread_id": "current-thread", "turn_id": "turn-1",
                         })
+                        self.assertEqual(json.loads(await process.stdout.readline()), {
+                            "type": "question-resolved", "thread_id": "current-thread", "request_id": "turn-1:call-1",
+                        })
+                        trace = [await process.stderr.readline() for _ in range(13)]
+                        self.assertNotIn(b"Do not log this question", b"".join(trace))
+                        self.assertNotIn(b"Do not log this answer", b"".join(trace))
+                        events = [json.loads(line) for line in trace]
+                        questions = [event for event in events if event["method"] == "item/tool/requestUserInput"]
+                        self.assertEqual([event["outcome"] for event in questions],
+                                         ["different-thread", "forwarded", "forwarded", "duplicate"])
+                        self.assertIs(questions[1]["is_blocking"], False)
+                        self.assertEqual(questions[1]["field_types"]["questions"], "list")
             finally:
                 if process.returncode is None:
                     process.terminate()
