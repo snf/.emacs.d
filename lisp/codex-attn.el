@@ -253,7 +253,7 @@ The returned buffer objects retain their identity when their names change."
        (consp (gethash buffer codex-attn--sessions-by-buffer))))
 
 (defun codex-attn-buffer-waiting-for-answer-p (buffer)
-  "Return non-nil if BUFFER has an unseen question awaiting an answer."
+  "Return non-nil if BUFFER has a pending question awaiting an answer."
   (seq-some #'codex-attn--question-open-p
             (gethash buffer codex-attn--sessions-by-buffer)))
 
@@ -440,6 +440,11 @@ identifies the completed turn."
   (and (plist-get session :request_id)
        (not (plist-get session :question_resolved))))
 
+(defun codex-attn--acknowledge-on-visit-p (session)
+  "Return non-nil if visiting SESSION can clear its attention indicator."
+  (not (and (eq (codex-attn--session-provider session) 'codex)
+            (codex-attn--question-open-p session))))
+
 (defun codex-attn--buffer-for-session (session)
   (let* ((thread-id (codex-attn--session-thread-id session))
          (request-id (plist-get session :request_id))
@@ -532,12 +537,13 @@ identifies the completed turn."
          (sessions (and (buffer-live-p buf)
                         (seq-filter
                          (lambda (session)
-                           (or (memq session (gethash buf codex-attn--sessions-by-buffer))
-                               (and (not (plist-get session :request_id))
-                                    (equal (codex-attn--session-thread-id session)
-                                           (buffer-local-value 'codex-attn-thread-id buf))
-                                    (eq (codex-attn--session-provider session)
-                                        (codex-attn--buffer-provider buf)))))
+                           (and (codex-attn--acknowledge-on-visit-p session)
+                                (or (memq session (gethash buf codex-attn--sessions-by-buffer))
+                                    (and (not (plist-get session :request_id))
+                                         (equal (codex-attn--session-thread-id session)
+                                                (buffer-local-value 'codex-attn-thread-id buf))
+                                         (eq (codex-attn--session-provider session)
+                                             (codex-attn--buffer-provider buf))))))
                          codex-attn--pending-sessions))))
     (dolist (session sessions)
       (codex-attn--remember-acknowledged-event session)
@@ -967,15 +973,16 @@ ORDER can be `fifo` or `recent`."
           (if-let* ((window (get-buffer-window buf t)))
               (select-window window)
             (switch-to-buffer buf))
-          (codex-attn--ack-session session))
+          (when (codex-attn--acknowledge-on-visit-p session)
+            (codex-attn--ack-session session)))
       (message "codex-attn: no buffer mapped for %s thread %s."
                provider (or thread-id "unknown")))))
 
 (defun codex-attn-jump-most-recent ()
   "Jump to the oldest unanswered question or pending session.
 
-Acknowledging only the selected session leaves later completions pending, so
-repeating the command advances through the attention queue."
+Visiting a Codex question leaves it pending until answered.  Other sessions
+are acknowledged on visit so repeated calls advance through the queue."
   (interactive)
   (let ((sessions (codex-attn-pending-sessions 'fifo)))
     (if sessions
