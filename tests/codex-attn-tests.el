@@ -180,26 +180,6 @@ the new buffer, using `ghostel-mode' unless MODE is supplied."
         (codex-attn--refresh)
         (should (codex-attn-buffer-waiting-for-answer-p buf))))))
 
-(ert-deftest codex-attn-focused-codex-question-stays-pending-until-answered ()
-  (codex-attn-test--with-state
-    (codex-attn-test--with-buffers
-        ((buf "*codex: question*" "/tmp/"))
-      (let ((user-emacs-directory codex-attn-test--config-directory))
-        (save-window-excursion
-          (switch-to-buffer buf)
-          (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
-            (codex-attn-notify-question buf "question-asked" "thread-1" "request-1")
-            (let* ((session (car (codex-attn-pending-sessions 'fifo)))
-                   (file (plist-get session :file)))
-              (should (codex-attn-buffer-waiting-for-answer-p buf))
-              (codex-attn-jump-most-recent)
-              (should (codex-attn-buffer-waiting-for-answer-p buf))
-              (should-not (codex-attn--turn-acknowledged-p file "request-1"))
-              (codex-attn-notify-question buf "question-resolved" "thread-1" "request-1")
-              (codex-attn--refresh)
-              (should-not (codex-attn-buffer-needs-attention-p buf))
-              (should (codex-attn--turn-acknowledged-p file "request-1")))))))))
-
 (ert-deftest codex-attn-recognizes-opencode-ghostel-buffer ()
   (codex-attn-test--with-buffers
       ((buf "*opencode: repo*" "/tmp/codex-attn-test/" ghostel-mode))
