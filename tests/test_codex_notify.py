@@ -2,14 +2,36 @@
 import json
 import os
 from pathlib import Path
+import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "codex-notify.py"
+
+
+def _protobuf_message(number, value):
+    def varint(number):
+        result = bytearray()
+        while number >= 128:
+            result.append((number & 127) | 128)
+            number >>= 7
+        result.append(number)
+        return bytes(result)
+
+    return varint((number << 3) | 2) + varint(len(value)) + value
+
+
+def _agy_task(kind, args):
+    field = _protobuf_message
+    arguments = b"".join(field(1, field(1, key) + field(2, value)) for key, value in args.items())
+    return field(140, arguments + field(2, field(3, field(6, kind))))
 
 
 class CodexNotifyTests(unittest.TestCase):
@@ -49,7 +71,7 @@ class CodexNotifyTests(unittest.TestCase):
         payload = {"hookEventName": name, "conversationId": "agy-conversation", **fields}
         result = subprocess.check_output(
             [sys.executable, str(SCRIPT), "--provider", "agy"],
-            input=json.dumps(payload), env=self.env, text=True,
+            input=json.dumps(payload), env=self.env, text=True, timeout=5,
         )
         return json.loads(result)
 
@@ -246,6 +268,146 @@ class CodexNotifyTests(unittest.TestCase):
         self.assertEqual(len(context["last_assistant_message"]), 16_384)
         self.assertIn("...[truncated]...", context["last_user_message"])
         self.assertIn("...[truncated]...", context["last_assistant_message"])
+
+    def _agy_completion_fixture(self):
+        root = Path(self.tmp.name) / "agy"
+        thread = "agy-conversation"
+        transcript = root / "brain" / thread / ".system_generated" / "logs" / "transcript_full.jsonl"
+        transcript.parent.mkdir(parents=True)
+        self.reply = {
+            "step_index": 3, "created_at": "2026-12-31T00:26:53Z",
+            "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Finished the scheduled report.",
+        }
+        transcript.write_text(json.dumps(self.reply) + "\n")
+        self.agy_summary = root / "conversation_summaries.db"
+        with closing(sqlite3.connect(self.agy_summary)) as db, db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, "
+                       "not_fully_idle INTEGER, has_waiting_steps INTEGER, step_count INTEGER, "
+                       "parent_conversation_id TEXT, spawner_conversation_id TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, 1, 0, 4, '', '')",
+                       (thread, "CASCADE_RUN_STATUS_IDLE"))
+        self.agy_steps = root / "conversations" / (thread + ".db")
+        self.agy_steps.parent.mkdir()
+        with closing(sqlite3.connect(self.agy_steps)) as db, db:
+            db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, "
+                       "step_format INTEGER, step_payload BLOB)")
+            db.execute("INSERT INTO steps VALUES (0, 132, 2, 0, ?)", (_agy_task(
+                b"schedule", {b"CronExpression": b"0 */6 * * *", b"IsDaemon": b"true"},
+            ),))
+            db.execute("INSERT INTO steps VALUES (1, 132, 2, 0, ?)", (_agy_task(
+                b"timer", {b"DurationSeconds": b"4000", b"TimerCondition": b"never"},
+            ),))
+            db.execute("INSERT INTO steps VALUES (3, 15, 3, 0, NULL)")
+        self.agy_stop = {
+            "conversationId": thread, "rootConversationId": thread, "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": str(transcript), "fullyIdle": False,
+        }
+        self.agy_transcript = transcript
+        self.identity = ("emacs-1", "terminal-1")
+        with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            module = runpy.run_path(str(SCRIPT))
+        return module["_notify_agy"].__globals__
+
+    def _recheck_agy(self, module):
+        path = module["_agy_candidate_path"](str(self.state_dir), "agy-conversation")
+        module["_agy_finish_when_ready"](str(self.state_dir), "agy-conversation", json.loads(path.read_text()))
+
+    def test_agy_scheduled_reply_alerts_once_across_both_stop_paths(self):
+        module = self._agy_completion_fixture()
+        with mock.patch.dict(os.environ, self.env), mock.patch.dict(module, {
+            "AGY_RECHECK_DELAYS": (0, 0), "_agy_start_recheck": mock.Mock(),
+        }):
+            module["_notify_agy"]("Stop", str(self.state_dir), self.agy_stop, self.identity)
+            pending = self.state_dir / "agy-conversation.json"
+            self.assertFalse(pending.exists())
+            module["_agy_start_recheck"].assert_called_once_with(str(self.state_dir), "agy-conversation")
+            self._recheck_agy(module)
+            first = self.read("agy-conversation")
+            self.assertEqual(first["last_assistant_message"], self.reply["content"])
+            self.assertEqual(first["terminal_id"], "terminal-1")
+            self.assertTrue(first["turn_id"].startswith("agy-reply:3:"))
+
+            # AGY can rewrite the transcript before the same Stop is reported
+            # as fully idle. Acknowledgement must survive that rewrite.
+            receipt = self.state_dir / "acknowledged" / pending.name
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps({"turn_ids": [first["turn_id"]]}))
+            pending.unlink()
+            compact = self.agy_transcript.with_name("transcript.jsonl")
+            compact.write_text(json.dumps({**self.reply, "content": "Finished the report…"}) + "\n")
+            module["_notify_agy"]("Stop", str(self.state_dir), {
+                **self.agy_stop, "fullyIdle": True, "transcriptPath": str(compact),
+            }, self.identity)
+            self.assertFalse(pending.exists())
+
+    def test_agy_scheduled_reply_waits_for_live_subagents_and_commands(self):
+        module = self._agy_completion_fixture()
+        with mock.patch.dict(os.environ, self.env), mock.patch.dict(module, {
+            "AGY_RECHECK_DELAYS": (0, 0), "_agy_start_recheck": mock.Mock(),
+        }):
+            module["_notify_agy"]("Stop", str(self.state_dir), self.agy_stop, self.identity)
+            pending = self.state_dir / "agy-conversation.json"
+            with closing(sqlite3.connect(self.agy_summary)) as db, db:
+                # Nested subagents can still run after their direct parent is idle.
+                db.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, 0, 1, ?, '')", (
+                    ("child", "CASCADE_RUN_STATUS_IDLE", 0, "agy-conversation"),
+                    ("grandchild", "CASCADE_RUN_STATUS_RUNNING", 1, "child"),
+                ))
+            self._recheck_agy(module)
+            self.assertFalse(pending.exists())
+            with closing(sqlite3.connect(self.agy_summary)) as db, db:
+                db.execute("UPDATE conversation_summaries SET status=?, not_fully_idle=0 WHERE conversation_id=?",
+                           ("CASCADE_RUN_STATUS_IDLE", "grandchild"))
+            with closing(sqlite3.connect(self.agy_steps)) as db, db:
+                db.execute("INSERT INTO steps VALUES (2, 132, 2, 0, ?)", (_agy_task(b"terminal", {}),))
+            self._recheck_agy(module)
+            self.assertFalse(pending.exists())
+            with closing(sqlite3.connect(self.agy_steps)) as db, db:
+                db.execute("UPDATE steps SET status=3 WHERE idx=2")
+            module["_notify_agy"]("Stop", str(self.state_dir), {
+                "conversationId": "grandchild", "rootConversationId": "agy-conversation",
+                "terminationReason": "NO_TOOL_CALL", "fullyIdle": False,
+            }, self.identity)
+            self.assertEqual(module["_agy_start_recheck"].call_count, 2)
+            self._recheck_agy(module)
+            self.assertTrue(pending.exists())
+
+    def test_agy_scheduled_reply_rejects_unknown_and_stale_snapshots(self):
+        module = self._agy_completion_fixture()
+        with mock.patch.dict(os.environ, self.env), mock.patch.dict(module, {
+            "AGY_RECHECK_DELAYS": (0, 0), "_agy_start_recheck": mock.Mock(),
+        }):
+            module["_notify_agy"]("Stop", str(self.state_dir), self.agy_stop, self.identity)
+            pending = self.state_dir / "agy-conversation.json"
+            for fmt, task in [(9, b"unknown format"), (0, _agy_task(
+                b"timer", {b"DurationSeconds": b"30", b"TimerCondition": b"any"},
+            ))]:
+                with closing(sqlite3.connect(self.agy_steps)) as db, db:
+                    db.execute("INSERT OR REPLACE INTO steps VALUES (2, 132, 2, ?, ?)", (fmt, task))
+                self._recheck_agy(module)
+                self.assertFalse(pending.exists())
+            with closing(sqlite3.connect(self.agy_steps)) as db, db:
+                db.execute("DELETE FROM steps WHERE idx=2")
+            # The snapshot still describes the prior reply while a new turn is
+            # being written. It can't fire the prior notification.
+            with self.agy_transcript.open("a") as stream:
+                stream.write(json.dumps({"step_index": 4, "type": "USER_INPUT", "content": "New work"}) + "\n")
+            self._recheck_agy(module)
+            self.assertFalse(pending.exists())
+
+    def test_agy_stop_returns_before_its_deferred_notification(self):
+        self._agy_completion_fixture()
+        with closing(sqlite3.connect(self.agy_summary)) as db, db:
+            db.execute("UPDATE conversation_summaries SET has_waiting_steps=1")
+        self.assertEqual(self.agy_hook("Stop", **self.agy_stop), {"decision": "allow"})
+        pending = self.state_dir / "agy-conversation.json"
+        self.assertFalse(pending.exists())
+        with closing(sqlite3.connect(self.agy_summary)) as db, db:
+            db.execute("UPDATE conversation_summaries SET has_waiting_steps=0")
+        deadline = time.monotonic() + 5
+        while not pending.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.read("agy-conversation")["last_assistant_message"], self.reply["content"])
 
     def test_copies_required_process_identity(self):
         self.notify(

@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
+import fcntl
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+import agy_completion
 
 
 CONTEXT_MESSAGE_MAX_CHARS = 16_384
 CONTEXT_TRUNCATION_MARKER = "\n...[truncated]...\n"
+AGY_RECHECK_DELAYS = (0.5, 1, 2, 4, 8, 15, 30, 60)
 
 
 def _pick(event, *keys):
@@ -278,7 +284,7 @@ def _agy_read_full_content(transcript_path, line_index, step_index):
 
 def _agy_transcript_context(transcript_path):
     if not isinstance(transcript_path, str) or not transcript_path:
-        return None, None
+        return None, None, None
     path = Path(transcript_path).expanduser()
     last_user = None
     last_assistant = None
@@ -303,7 +309,7 @@ def _agy_transcript_context(transcript_path):
                 elif entry_type == "PLANNER_RESPONSE":
                     last_assistant = (idx, obj)
     except OSError:
-        return None, None
+        return None, None, None
 
     def resolve_content(entry):
         if entry is None:
@@ -320,7 +326,8 @@ def _agy_transcript_context(transcript_path):
     user_text = _agy_extract_user_request(resolve_content(last_user))
     assistant_raw = resolve_content(last_assistant)
     assistant_text = assistant_raw.strip() if isinstance(assistant_raw, str) and assistant_raw.strip() else None
-    return _bounded_context_text(user_text), _bounded_context_text(assistant_text)
+    reply = agy_completion.reply_id(last_assistant[1]) if last_assistant else None
+    return _bounded_context_text(user_text), _bounded_context_text(assistant_text), reply
 
 
 def _agy_turn_id(event):
@@ -334,6 +341,138 @@ def _agy_turn_id(event):
     except OSError:
         return None
     return f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _agy_candidate_path(state_dir, thread_id):
+    return Path(state_dir) / ".completion-checks" / (thread_id + ".json")
+
+
+@contextmanager
+def _agy_completion_lock(candidate):
+    candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with candidate.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _agy_complete(state_dir, thread_id, cwd, identity, transcript, context):
+    user_text, answer, reply = context
+    legacy_id = _agy_turn_id({"transcriptPath": transcript})
+    if reply and legacy_id:
+        path = Path(state_dir) / (thread_id + ".json")
+        old = _read_json_file(path) or {}
+        if old.get("turn_id") == legacy_id or _acknowledged(path, legacy_id):
+            return
+    _notify("agy", state_dir, {
+        "type": "agent-turn-complete",
+        "thread_id": thread_id,
+        "turn_id": reply or legacy_id,
+        "cwd": cwd,
+        "input_messages": user_text,
+        "last_assistant_message": answer,
+    }, identity)
+
+
+def _agy_start_recheck(state_dir, thread_id):
+    # Let AGY finish persisting its state after the Stop hook returns.
+    path = _agy_candidate_path(state_dir, thread_id)
+    with path.with_suffix(".worker").open("a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        fd = lease.fileno()
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--agy-recheck", state_dir, thread_id, str(fd)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, pass_fds=(fd,),
+        )
+
+
+def _agy_run_recheck(state_dir, thread_id, lease_fd):
+    path = _agy_candidate_path(state_dir, thread_id)
+    with os.fdopen(lease_fd, "a") as lease:
+        while True:
+            candidate = _read_json_file(path)
+            if candidate:
+                _agy_finish_when_ready(state_dir, thread_id, candidate)
+            with _agy_completion_lock(path):
+                latest = _read_json_file(path)
+                if latest and latest != candidate:
+                    continue
+                # Release under the same lock used to publish candidates so a
+                # Stop arriving as the worker exits can start another worker.
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                return
+
+
+def _agy_finish_when_ready(state_dir, thread_id, candidate):
+    path = _agy_candidate_path(state_dir, thread_id)
+    transcript = candidate["transcript"]
+    expected = tuple(candidate["reply"])
+    directory = agy_completion.data_dir(transcript, thread_id)
+    if directory is None:
+        return
+    previously_ready = False
+    for delay in AGY_RECHECK_DELAYS:
+        time.sleep(delay)
+        if _read_json_file(path) != candidate:
+            return
+        tail = agy_completion.tail_reply(transcript)
+        if tail is not None and tail != expected:
+            return
+        ready = tail == expected and agy_completion.ready(directory, thread_id, expected[0])
+        if ready and previously_ready:
+            context = _agy_transcript_context(transcript)
+            with _agy_completion_lock(path):
+                if (_read_json_file(path) == candidate and context[2] == expected[1]
+                        and agy_completion.tail_reply(transcript) == expected
+                        and agy_completion.ready(directory, thread_id, expected[0])):
+                    _agy_complete(state_dir, thread_id, candidate["cwd"], candidate["identity"], transcript, context)
+                    path.unlink(missing_ok=True)
+                    return
+        previously_ready = ready
+
+
+def _agy_stop_completion(state_dir, thread_id, cwd, event, identity):
+    transcript = event.get("transcriptPath")
+    path = _agy_candidate_path(state_dir, thread_id)
+    directory = agy_completion.data_dir(transcript, thread_id)
+    if event.get("fullyIdle") is True:
+        candidate = _read_json_file(path)
+        context = _agy_transcript_context(transcript)
+        if directory is None and not path.exists():
+            _agy_complete(state_dir, thread_id, cwd, identity, transcript, context)
+        else:
+            with _agy_completion_lock(path):
+                _agy_complete(state_dir, thread_id, cwd, identity, transcript, context)
+                if _read_json_file(path) == candidate:
+                    path.unlink(missing_ok=True)
+    elif event.get("fullyIdle") is False and directory is not None:
+        root = event.get("rootConversationId")
+        if root and thread_id != root:
+            return
+        reply = agy_completion.tail_reply(transcript)
+        if reply is not None:
+            with _agy_completion_lock(path):
+                _atomic_write_json(path, {
+                    "cwd": cwd, "identity": identity, "transcript": transcript, "reply": reply,
+                    "recheck_requested_at": time.time_ns(),
+                })
+            _agy_start_recheck(state_dir, thread_id)
+
+
+def _agy_recheck_parent(state_dir, root):
+    path = _agy_candidate_path(state_dir, root)
+    if not path.exists():
+        return
+    with _agy_completion_lock(path):
+        candidate = _read_json_file(path)
+        if not candidate:
+            return
+        candidate["recheck_requested_at"] = time.time_ns()
+        _atomic_write_json(path, candidate)
+    _agy_start_recheck(state_dir, root)
 
 
 def _notify_agy(hook, configured_state_dir, event, identity):
@@ -387,10 +526,19 @@ def _notify_agy(hook, configured_state_dir, event, identity):
                     _mark_question_resolved(path, question)
 
         reason = event.get("terminationReason")
-        if reason in ("USER_CANCELED", "CANCELED"):
-            return
         error = event.get("error")
         error = error.strip() if isinstance(error, str) else ""
+        if reason not in ("NO_TOOL_CALL", "model_stop") or error:
+            candidate = _agy_candidate_path(state_dir, thread_id)
+            if candidate.exists():
+                with _agy_completion_lock(candidate):
+                    candidate.unlink(missing_ok=True)
+
+        root = event.get("rootConversationId")
+        if _valid_thread_id(root) and root != thread_id:
+            _agy_recheck_parent(state_dir, root)
+        if reason in ("USER_CANCELED", "CANCELED"):
+            return
         if reason == "ERROR" or error:
             _notify("agy", state_dir, {
                 "type": "agent-turn-failed",
@@ -399,18 +547,8 @@ def _notify_agy(hook, configured_state_dir, event, identity):
                 "cwd": cwd,
                 "error": error or "Antigravity stopped with an execution error.",
             }, identity)
-        elif fully_idle and reason in ("NO_TOOL_CALL", "model_stop"):
-            last_user_message, last_assistant_message = _agy_transcript_context(
-                event.get("transcriptPath")
-            )
-            _notify("agy", state_dir, {
-                "type": "agent-turn-complete",
-                "thread_id": thread_id,
-                "turn_id": _agy_turn_id(event),
-                "cwd": cwd,
-                "input_messages": last_user_message,
-                "last_assistant_message": last_assistant_message,
-            }, identity)
+        elif reason in ("NO_TOOL_CALL", "model_stop"):
+            _agy_stop_completion(state_dir, thread_id, cwd, event, identity)
 
 
 def _bounded_context_text(value):
@@ -569,6 +707,9 @@ def _notify(provider, state_dir, event, identity):
 
 
 def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "--agy-recheck" and _valid_thread_id(sys.argv[3]):
+        _agy_run_recheck(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        return 0
     provider, configured_state_dir, payload_arg, provider_explicit = _parse_args()
     payload = _read_payload(payload_arg)
     try:
